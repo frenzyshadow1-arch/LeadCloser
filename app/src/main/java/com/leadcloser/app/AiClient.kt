@@ -125,7 +125,11 @@ object AiClient {
             - set_model (value = exact model id)
             - set_quota (value = total quota integer tokens, e.g. "5000000")
             - reset_quota (value = "true")
-            Never include <APP_ACTION> unless the user asked to update a setting.
+            - set_reply_delay (value = seconds: "0", "15", "30", "60", or "120")
+            - generate_photo (special schema: {"action":"generate_photo","prompt":"detailed English image prompt","style":"Boutique Product","aspect":"3:4"})
+              Allowed styles: "Boutique Product", "Catalog", "Model Wear", "Promo Graphics". Allowed aspects: "3:4", "1:1".
+            When the user asks to create/generate a photo/image (in Hindi/Hinglish/English), always emit the generate_photo <APP_ACTION> tag with a rich English image prompt!
+            Never include <APP_ACTION> unless the user asked to update a setting or generate a photo.
         """.trimIndent()
 
         val messagesArray = JSONArray().apply {
@@ -160,8 +164,19 @@ object AiClient {
                 val obj = JSONObject(rawJson)
                 val action = obj.optString("action").trim()
                 val value = obj.optString("value").trim()
+                val prompt = obj.optString("prompt").trim()
+                val style = obj.optString("style").trim()
+                val aspect = obj.optString("aspect").trim()
                 if (action.isNotEmpty()) {
-                    parsedActions.add(AppAction(action = action, value = value))
+                    parsedActions.add(
+                        AppAction(
+                            action = action,
+                            value = value,
+                            prompt = prompt,
+                            style = style,
+                            aspect = aspect
+                        )
+                    )
                 }
             }
         }

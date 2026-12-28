@@ -16,6 +16,23 @@ enum class LeadStatus(val label: String) {
     }
 }
 
+data class MediaAsset(
+    val id: String,
+    val prompt: String,
+    val category: String,
+    val style: String,
+    val aspect: String,
+    val filePath: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class PendingDirectReply(
+    val leadId: String,
+    val text: String,
+    val secondsRemaining: Int,
+    val totalSeconds: Int
+)
+
 data class ProviderProfile(
     val id: String,
     val name: String,
@@ -32,7 +49,10 @@ data class ModelInfo(
 
 data class AppAction(
     val action: String,
-    val value: String
+    val value: String = "",
+    val prompt: String = "",
+    val style: String = "",
+    val aspect: String = ""
 )
 
 data class RemoteQuotaSnapshot(
@@ -56,7 +76,9 @@ data class AppSettings(
     val detectedProvider: String = "",
     val activeProfileId: String = "",
     val freeModelsOnly: Boolean = false,
-    val thinkMode: Boolean = false
+    val thinkMode: Boolean = false,
+    val replyDelaySeconds: Int = 0,
+    val autoQueueDelayedReply: Boolean = false
 ) {
     fun parsedOwnHandles(): List<String> =
         ownHandles.split(",", "\n")
@@ -66,6 +88,13 @@ data class AppSettings(
     companion object {
         const val DEFAULT_MODEL = "qwen/qwen4-35b-a3b-uncensored"
         const val DEFAULT_DEMO_URL = "https://meeras-boutique-demo.netlify.app/"
+        val REPLY_DELAY_OPTIONS = listOf(0, 15, 30, 60, 120)
+
+        fun formatDelayLabel(seconds: Int): String = when (seconds) {
+            0 -> "Instant (0s)"
+            120 -> "2m"
+            else -> "${seconds}s"
+        }
     }
 }
 
@@ -132,6 +161,8 @@ data class ChatMessage(
     val content: String,
     val totalTokens: Int = 0,
     val appliedActions: List<String> = emptyList(),
+    val imagePath: String = "",
+    val imageAssetId: String = "",
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -159,7 +190,6 @@ object ProviderDetector {
         val url = baseUrl.trim().lowercase(Locale.US)
         val key = apiKey.trim()
 
-        // 1. Check Base URL host patterns
         when {
             url.contains("inferway") -> return "Inferway"
             url.contains("openrouter.ai") -> return "OpenRouter"
@@ -177,7 +207,6 @@ object ProviderDetector {
             url.contains("ollama") || url.contains("localhost") || url.contains("127.0.0.1") -> return "Local"
         }
 
-        // 2. Check common API key prefix patterns (non-secret format detection only)
         when {
             key.startsWith("sk-or-") -> return "OpenRouter"
             key.startsWith("gsk_") -> return "Groq"
@@ -189,7 +218,6 @@ object ProviderDetector {
             key.startsWith("sk-") && url.isEmpty() -> return "OpenAI"
         }
 
-        // 3. Fallback to model owner/catalog hint
         val topOwner = models
             .map { it.owner.trim() }
             .filter { it.isNotEmpty() }
@@ -204,7 +232,6 @@ object ProviderDetector {
             }.take(18)
         }
 
-        // 4. Derive short host name if a URL was provided
         if (url.isNotEmpty()) {
             val host = url
                 .removePrefix("https://")

@@ -6,11 +6,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.BookmarkAdd
@@ -52,9 +57,12 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlaylistAddCheck
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tune
@@ -98,6 +106,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -105,6 +114,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -121,19 +132,26 @@ import com.leadcloser.app.AiClient
 import com.leadcloser.app.AppAction
 import com.leadcloser.app.AppSettings
 import com.leadcloser.app.ChatMessage
+import com.leadcloser.app.DirectReplyManager
+import com.leadcloser.app.ImageGenClient
 import com.leadcloser.app.LeadItem
 import com.leadcloser.app.LeadNotificationListener
 import com.leadcloser.app.LeadPipeline
 import com.leadcloser.app.LeadStatus
 import com.leadcloser.app.LeadStore
+import com.leadcloser.app.MediaAsset
 import com.leadcloser.app.ModelInfo
+import com.leadcloser.app.PendingDirectReply
 import com.leadcloser.app.PipelineOutcome
 import com.leadcloser.app.ProviderDetector
 import com.leadcloser.app.ProviderProfile
 import com.leadcloser.app.QuotaStats
 import com.leadcloser.app.RemoteQuotaSnapshot
 import com.leadcloser.app.SupportedPlatforms
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -143,6 +161,7 @@ private enum class AppTab(val title: String) {
     LEADS("Leads"),
     FOLLOW_UP("Follow-up"),
     CHAT("Chat"),
+    LIBRARY("Library"),
     SETTINGS("Settings")
 }
 
@@ -171,8 +190,11 @@ fun LeadCloserApp() {
     val chatMessages by LeadStore.chatFlow.collectAsState()
     val profiles by LeadStore.profilesFlow.collectAsState()
     val syncedModels by LeadStore.modelsFlow.collectAsState()
+    val mediaAssets by LeadStore.mediaFlow.collectAsState()
     val settings by LeadStore.settingsFlow.collectAsState()
     val listenerConnected by LeadNotificationListener.isConnected.collectAsState()
+    val activeReplyLeadIds by DirectReplyManager.activeLeadIdsFlow.collectAsState()
+    val pendingReplies by DirectReplyManager.pendingRepliesFlow.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var listenerEnabled by remember { mutableStateOf(LeadNotificationListener.isPermissionEnabled(context)) }
@@ -186,6 +208,7 @@ fun LeadCloserApp() {
         LeadStore.refreshChat(context)
         LeadStore.refreshProfiles(context)
         LeadStore.refreshModels(context)
+        LeadStore.refreshMedia(context)
         listenerEnabled = LeadNotificationListener.isPermissionEnabled(context)
     }
 
@@ -196,6 +219,7 @@ fun LeadCloserApp() {
                 LeadStore.refreshQuota(context)
                 LeadStore.refreshRemoteQuota(context)
                 LeadStore.refreshLeads(context)
+                LeadStore.refreshMedia(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -236,8 +260,9 @@ fun LeadCloserApp() {
         selectedTab = AppTab.CHAT.ordinal
     }
 
-    fun applySmartActions(actions: List<AppAction>): List<String> {
+    fun applySmartActions(actions: List<AppAction>): Pair<List<String>, List<AppAction>> {
         val appliedLabels = mutableListOf<String>()
+        val photoActions = mutableListOf<AppAction>()
         var current = LeadStore.loadSettings(context)
         var settingsChanged = false
 
@@ -287,13 +312,28 @@ fun LeadCloserApp() {
                     LeadStore.resetQuotaUsage(context)
                     appliedLabels.add("Quota reset")
                 }
+                "set_reply_delay" -> {
+                    val parsed = act.value.filter { it.isDigit() }.toIntOrNull()
+                    if (parsed != null) {
+                        val valid = AppSettings.REPLY_DELAY_OPTIONS.minByOrNull { kotlin.math.abs(it - parsed) } ?: 0
+                        current = current.copy(replyDelaySeconds = valid)
+                        settingsChanged = true
+                        appliedLabels.add("Reply delay: ${AppSettings.formatDelayLabel(valid)}")
+                    }
+                }
+                "generate_photo" -> {
+                    if (act.prompt.isNotBlank() || act.value.isNotBlank()) {
+                        photoActions.add(act)
+                        appliedLabels.add("Photo queued")
+                    }
+                }
             }
         }
 
         if (settingsChanged) {
             LeadStore.saveSettings(context, current)
         }
-        return appliedLabels
+        return appliedLabels to photoActions
     }
 
     val isProviderConfigured = settings.apiBaseUrl.isNotBlank()
@@ -387,13 +427,14 @@ fun LeadCloserApp() {
                         AppTab.LEADS -> Icons.Outlined.MarkChatUnread
                         AppTab.FOLLOW_UP -> Icons.Outlined.PlaylistAddCheck
                         AppTab.CHAT -> Icons.AutoMirrored.Outlined.Chat
+                        AppTab.LIBRARY -> Icons.Outlined.PhotoLibrary
                         AppTab.SETTINGS -> Icons.Outlined.Settings
                     }
                     NavigationBarItem(
                         selected = selectedTab == index,
                         onClick = { selectedTab = index },
                         icon = { Icon(icon, contentDescription = tab.title) },
-                        label = { Text(tab.title, maxLines = 1, fontSize = 11.sp) },
+                        label = { Text(tab.title, maxLines = 1, fontSize = 10.sp) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = ForestGreen,
                             selectedTextColor = ForestGreen,
@@ -416,7 +457,21 @@ fun LeadCloserApp() {
                 AppTab.LEADS -> LeadsScreen(
                     leads = leads,
                     demoUrl = settings.demoUrl,
+                    activeReplyLeadIds = activeReplyLeadIds,
+                    pendingReplies = pendingReplies,
                     onCopyReply = { idx, reply -> copyText("Reply ${idx + 1}", reply) },
+                    onSendDirectReply = { lead, reply ->
+                        DirectReplyManager.scheduleOrSend(context, lead, reply) { msg ->
+                            showMessage(msg)
+                        }
+                    },
+                    onSendReplyNow = { lead ->
+                        DirectReplyManager.sendNow(context, lead) { msg -> showMessage(msg) }
+                    },
+                    onCancelPendingReply = { leadId ->
+                        DirectReplyManager.cancel(leadId)
+                        showMessage("Delayed reply cancelled")
+                    },
                     onCopyDemo = { url -> copyText("Demo Link", url) },
                     onOpenExternalChat = ::openExternalChat,
                     onOpenAiChat = ::openAiChatForLead,
@@ -452,11 +507,21 @@ fun LeadCloserApp() {
                         LeadStore.saveSettings(context, settings.copy(thinkMode = enabled))
                     },
                     onApplyActions = ::applySmartActions,
+                    onShareImage = { path ->
+                        ImageGenClient.shareImage(context, path)
+                            .onFailure { showMessage("Share failed: ${it.message}") }
+                    },
+                    onViewLibrary = { selectedTab = AppTab.LIBRARY.ordinal },
                     onCopy = { text -> copyText("AI reply", text) },
                     onClear = {
                         LeadStore.clearChat(context)
                         showMessage("Chat cleared")
                     },
+                    onNotify = ::showMessage
+                )
+
+                AppTab.LIBRARY -> LibraryScreen(
+                    assets = mediaAssets,
                     onNotify = ::showMessage
                 )
 
@@ -482,7 +547,12 @@ fun LeadCloserApp() {
 private fun LeadsScreen(
     leads: List<LeadItem>,
     demoUrl: String,
+    activeReplyLeadIds: Set<String>,
+    pendingReplies: Map<String, PendingDirectReply>,
     onCopyReply: (Int, String) -> Unit,
+    onSendDirectReply: (LeadItem, String) -> Unit,
+    onSendReplyNow: (LeadItem) -> Unit,
+    onCancelPendingReply: (String) -> Unit,
     onCopyDemo: (String) -> Unit,
     onOpenExternalChat: (LeadItem) -> Unit,
     onOpenAiChat: (LeadItem) -> Unit,
@@ -505,7 +575,12 @@ private fun LeadsScreen(
             LeadCard(
                 lead = lead,
                 demoUrl = demoUrl,
+                hasRemoteInput = activeReplyLeadIds.contains(lead.id),
+                pendingReply = pendingReplies[lead.id],
                 onCopyReply = onCopyReply,
+                onSendDirectReply = { reply -> onSendDirectReply(lead, reply) },
+                onSendReplyNow = { onSendReplyNow(lead) },
+                onCancelPendingReply = { onCancelPendingReply(lead.id) },
                 onCopyDemo = onCopyDemo,
                 onOpenExternalChat = { onOpenExternalChat(lead) },
                 onOpenAiChat = { onOpenAiChat(lead) },
@@ -520,7 +595,12 @@ private fun LeadsScreen(
 private fun LeadCard(
     lead: LeadItem,
     demoUrl: String,
+    hasRemoteInput: Boolean,
+    pendingReply: PendingDirectReply?,
     onCopyReply: (Int, String) -> Unit,
+    onSendDirectReply: (String) -> Unit,
+    onSendReplyNow: () -> Unit,
+    onCancelPendingReply: () -> Unit,
     onCopyDemo: (String) -> Unit,
     onOpenExternalChat: () -> Unit,
     onOpenAiChat: () -> Unit,
@@ -591,11 +671,55 @@ private fun LeadCard(
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = timeText,
-                    fontSize = 11.sp,
-                    color = InkMuted
-                )
+                Text(text = timeText, fontSize = 11.sp, color = InkMuted)
+            }
+
+            // Bronze Countdown Banner while delayed RemoteInput reply is queued
+            if (pendingReply != null) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    color = BronzeSoft,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, Bronze),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Sending in ${pendingReply.secondsRemaining}s...",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = InkDark
+                            )
+                            Text(
+                                text = pendingReply.text,
+                                fontSize = 11.sp,
+                                color = InkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        TextButton(
+                            onClick = onSendReplyNow,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Send Now", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ForestGreen)
+                        }
+                        TextButton(
+                            onClick = onCancelPendingReply,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Cancel", fontSize = 11.sp, color = ErrorRed)
+                        }
+                    }
+                }
             }
 
             Spacer(Modifier.height(8.dp))
@@ -611,11 +735,7 @@ private fun LeadCard(
                 ) {
                     if (history.size > 1) {
                         history.dropLast(1).forEach { prev ->
-                            Text(
-                                text = prev,
-                                color = InkMuted,
-                                fontSize = 12.sp
-                            )
+                            Text(text = prev, color = InkMuted, fontSize = 12.sp)
                         }
                     }
                     Text(
@@ -634,9 +754,7 @@ private fun LeadCard(
                     Icons.Outlined.AutoAwesome,
                     contentDescription = null,
                     tint = Bronze,
-                    modifier = Modifier
-                        .padding(top = 2.dp)
-                        .size(15.dp)
+                    modifier = Modifier.padding(top = 2.dp).size(15.dp)
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
@@ -690,16 +808,9 @@ private fun LeadCard(
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ForestGreen,
-                        contentColor = Color.White
-                    )
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
                 ) {
-                    Icon(
-                        Icons.AutoMirrored.Outlined.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp)
-                    )
+                    Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Open Chat", fontSize = 13.sp)
                 }
@@ -712,12 +823,7 @@ private fun LeadCard(
                     border = BorderStroke(1.dp, Bronze),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = InkDark)
                 ) {
-                    Icon(
-                        Icons.AutoMirrored.Outlined.Chat,
-                        contentDescription = null,
-                        tint = Bronze,
-                        modifier = Modifier.size(15.dp)
-                    )
+                    Icon(Icons.AutoMirrored.Outlined.Chat, contentDescription = null, tint = Bronze, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Chat", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
@@ -744,34 +850,37 @@ private fun LeadCard(
                         .fillMaxWidth()
                         .padding(bottom = 6.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = reply,
-                            fontSize = 13.sp,
-                            color = InkDark,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { onCopyReply(idx, reply) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ForestGreen,
-                                contentColor = Color.White
-                            ),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.height(34.dp)
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Text(text = reply, fontSize = 13.sp, color = InkDark)
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                Icons.Outlined.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Copy ${idx + 1}", fontSize = 12.sp)
+                            OutlinedButton(
+                                onClick = { onCopyReply(idx, reply) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Copy ${idx + 1}", fontSize = 11.sp)
+                            }
+                            if (hasRemoteInput) {
+                                Button(
+                                    onClick = { onSendDirectReply(reply) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = null, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Send", fontSize = 11.sp)
+                                }
+                            }
                         }
                     }
                 }
@@ -784,12 +893,7 @@ private fun LeadCard(
                 border = BorderStroke(1.dp, Bronze),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen)
             ) {
-                Icon(
-                    Icons.Outlined.Link,
-                    contentDescription = null,
-                    tint = Bronze,
-                    modifier = Modifier.size(16.dp)
-                )
+                Icon(Icons.Outlined.Link, contentDescription = null, tint = Bronze, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Copy Demo Link", fontWeight = FontWeight.SemiBold)
             }
@@ -870,11 +974,7 @@ private fun FollowUpScreen(
                                 PlatformBadge(lead.platform)
                             }
                             Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = lead.summary,
-                                fontSize = 13.sp,
-                                color = InkMuted
-                            )
+                            Text(text = lead.summary, fontSize = 13.sp, color = InkMuted)
                             Spacer(Modifier.height(10.dp))
                             Row(
                                 modifier = Modifier
@@ -890,11 +990,7 @@ private fun FollowUpScreen(
                                         label = { Text(status.label, fontSize = 12.sp) },
                                         leadingIcon = if (selected) {
                                             {
-                                                Icon(
-                                                    Icons.Outlined.CheckCircle,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp)
-                                                )
+                                                Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
                                             }
                                         } else null,
                                         colors = FilterChipDefaults.filterChipColors(
@@ -923,7 +1019,9 @@ private fun ChatScreen(
     syncedModels: List<ModelInfo>,
     onSelectModel: (String) -> Unit,
     onToggleThinkMode: (Boolean) -> Unit,
-    onApplyActions: (List<AppAction>) -> List<String>,
+    onApplyActions: (List<AppAction>) -> Pair<List<String>, List<AppAction>>,
+    onShareImage: (String) -> Unit,
+    onViewLibrary: () -> Unit,
     onCopy: (String) -> Unit,
     onClear: () -> Unit,
     onNotify: (String) -> Unit
@@ -933,6 +1031,7 @@ private fun ChatScreen(
     val listState = rememberLazyListState()
 
     var isSending by remember { mutableStateOf(false) }
+    var isGeneratingPhoto by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
 
     val pickerModels = remember(syncedModels, settings.model) {
@@ -984,9 +1083,9 @@ private fun ChatScreen(
             if (result.error != null) {
                 onNotify("Chat error: ${result.error}")
             } else {
-                val applied = if (result.actions.isNotEmpty()) {
+                val (applied, photoActions) = if (result.actions.isNotEmpty()) {
                     onApplyActions(result.actions)
-                } else emptyList()
+                } else emptyList<String>() to emptyList<AppAction>()
 
                 LeadStore.appendChatMessage(
                     context,
@@ -994,12 +1093,46 @@ private fun ChatScreen(
                         id = UUID.randomUUID().toString(),
                         role = "assistant",
                         content = result.content.ifBlank {
-                            if (applied.isNotEmpty()) "Done! Settings updated." else "(Empty response)"
+                            if (applied.isNotEmpty()) "Done! Action applied." else "(Empty response)"
                         },
                         totalTokens = result.usage.totalTokens,
                         appliedActions = applied
                     )
                 )
+
+                // Execute free AI photo generation tool calls automatically
+                photoActions.forEach { photoAct ->
+                    val imgPrompt = photoAct.prompt.ifBlank { photoAct.value }
+                    val style = photoAct.style.takeIf { it in ImageGenClient.STYLES } ?: "Boutique Product"
+                    val aspect = photoAct.aspect.takeIf { it in ImageGenClient.ASPECT_OPTIONS } ?: "3:4"
+
+                    isGeneratingPhoto = true
+                    val imgResult = ImageGenClient.generateFreePhoto(
+                        context = context,
+                        prompt = imgPrompt,
+                        style = style,
+                        modelId = "flux",
+                        aspect = aspect,
+                        category = "AI Generated"
+                    )
+                    isGeneratingPhoto = false
+
+                    imgResult.onSuccess { asset ->
+                        LeadStore.appendChatMessage(
+                            context,
+                            ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                role = "assistant",
+                                content = "Generated ($style · $aspect): ${asset.prompt}",
+                                appliedActions = listOf("Saved to Library"),
+                                imagePath = asset.filePath,
+                                imageAssetId = asset.id
+                            )
+                        )
+                    }.onFailure { err ->
+                        onNotify("Photo generation failed: ${err.message}")
+                    }
+                }
             }
         }
     }
@@ -1067,10 +1200,7 @@ private fun ChatScreen(
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
                                         if (m.isFree) {
-                                            Surface(
-                                                color = SuccessGreenSoft,
-                                                shape = RoundedCornerShape(4.dp)
-                                            ) {
+                                            Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(4.dp)) {
                                                 Text(
                                                     text = "FREE",
                                                     color = SuccessGreen,
@@ -1092,12 +1222,7 @@ private fun ChatScreen(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Think",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = InkMuted
-                    )
+                    Text(text = "Think", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = InkMuted)
                     Spacer(Modifier.width(4.dp))
                     Switch(
                         checked = settings.thinkMode,
@@ -1124,6 +1249,22 @@ private fun ChatScreen(
             }
         }
 
+        if (isGeneratingPhoto) {
+            Surface(
+                color = BronzeSoft,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, color = ForestGreen, modifier = Modifier.size(14.dp))
+                    Text("Generating free photo via FLUX-Free...", fontSize = 12.sp, color = InkDark)
+                }
+            }
+        }
+
         if (messages.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -1142,12 +1283,7 @@ private fun ChatScreen(
                         modifier = Modifier.size(56.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Outlined.AutoAwesome,
-                                contentDescription = null,
-                                tint = ForestGreen,
-                                modifier = Modifier.size(26.dp)
-                            )
+                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = ForestGreen, modifier = Modifier.size(26.dp))
                         }
                     }
                     Text(
@@ -1157,7 +1293,7 @@ private fun ChatScreen(
                         fontSize = 20.sp
                     )
                     Text(
-                        text = "Draft Hinglish closing replies or control app settings naturally by chatting.",
+                        text = "Draft Hinglish closing replies, update settings, or ask to generate free product photos.",
                         fontSize = 13.sp,
                         color = InkMuted
                     )
@@ -1192,17 +1328,16 @@ private fun ChatScreen(
                 items(messages, key = { it.id }) { msg ->
                     ChatBubble(
                         message = msg,
-                        onCopy = { onCopy(msg.content) }
+                        onCopy = { onCopy(msg.content) },
+                        onShareImage = { onShareImage(msg.imagePath) },
+                        onViewLibrary = onViewLibrary
                     )
                 }
             }
         }
 
         // Rounded Pill Input Bar + Circular Forest Green Send Button
-        Surface(
-            color = WarmIvory,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Surface(color = WarmIvory, modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1212,7 +1347,7 @@ private fun ChatScreen(
                 OutlinedTextField(
                     value = draft,
                     onValueChange = onDraftChange,
-                    placeholder = { Text("Ask AI or change settings...", fontSize = 14.sp) },
+                    placeholder = { Text("Ask AI, change settings, or generate photo...", fontSize = 14.sp) },
                     shape = RoundedCornerShape(28.dp),
                     maxLines = 4,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -1233,18 +1368,9 @@ private fun ChatScreen(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         if (isSending) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
                         } else {
-                            Icon(
-                                Icons.AutoMirrored.Outlined.Send,
-                                contentDescription = "Send",
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
@@ -1274,7 +1400,12 @@ private fun QuickActionChip(label: String, onClick: () -> Unit) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChatBubble(message: ChatMessage, onCopy: () -> Unit) {
+private fun ChatBubble(
+    message: ChatMessage,
+    onCopy: () -> Unit,
+    onShareImage: () -> Unit,
+    onViewLibrary: () -> Unit
+) {
     val isUser = message.role == "user"
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1292,12 +1423,49 @@ private fun ChatBubble(message: ChatMessage, onCopy: () -> Unit) {
             border = if (isUser) null else BorderStroke(1.dp, HairlineBorder),
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
-            Text(
-                text = message.content,
-                color = if (isUser) Color.White else InkDark,
-                fontSize = 14.sp,
-                modifier = Modifier.padding(12.dp)
-            )
+            Column(modifier = Modifier.padding(12.dp)) {
+                if (message.imagePath.isNotBlank()) {
+                    LocalFileImage(
+                        filePath = message.imagePath,
+                        contentDescription = message.content,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(230.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                Text(
+                    text = message.content,
+                    color = if (isUser) Color.White else InkDark,
+                    fontSize = 14.sp
+                )
+                if (message.imagePath.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onShareImage,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Share", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onViewLibrary,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            border = BorderStroke(1.dp, Bronze),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("View in Library", fontSize = 12.sp, color = InkDark)
+                        }
+                    }
+                }
+            }
         }
 
         if (!isUser) {
@@ -1334,22 +1502,444 @@ private fun ChatBubble(message: ChatMessage, onCopy: () -> Unit) {
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                     modifier = Modifier.height(26.dp)
                 ) {
-                    Icon(
-                        Icons.Outlined.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(13.dp)
-                    )
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Copy", fontSize = 11.sp)
                 }
                 if (message.totalTokens > 0) {
-                    Text(
-                        text = "${message.totalTokens} tokens",
-                        fontSize = 11.sp,
-                        color = InkMuted
-                    )
+                    Text(text = "${message.totalTokens} tokens", fontSize = 11.sp, color = InkMuted)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LibraryScreen(
+    assets: List<MediaAsset>,
+    onNotify: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var prompt by remember { mutableStateOf("") }
+    var selectedStyle by remember { mutableStateOf(ImageGenClient.STYLES.first()) }
+    var selectedModelId by remember { mutableStateOf("flux") }
+    var selectedAspect by remember { mutableStateOf("3:4") }
+    var isGenerating by remember { mutableStateOf(false) }
+
+    var searchQuery by remember { mutableStateOf("") }
+    var activeCategory by remember { mutableStateOf("All") }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val category = if (activeCategory == "All") "Product Shoots" else activeCategory
+                ImageGenClient.importFromGallery(context, uri, category = category)
+                    .onSuccess { onNotify("Imported photo into $category") }
+                    .onFailure { onNotify("Import failed: ${it.message}") }
+            }
+        }
+    }
+
+    val filteredAssets = remember(assets, activeCategory, searchQuery) {
+        assets.filter { asset ->
+            val catMatch = activeCategory == "All" || asset.category.equals(activeCategory, ignoreCase = true)
+            val q = searchQuery.trim().lowercase(Locale.US)
+            val qMatch = q.isEmpty() ||
+                asset.prompt.lowercase(Locale.US).contains(q) ||
+                asset.style.lowercase(Locale.US).contains(q) ||
+                asset.category.lowercase(Locale.US).contains(q)
+            catMatch && qMatch
+        }
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Top Card: Free AI Photo Generator
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CardSurface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                border = BorderStroke(1.dp, BronzeDividerColor)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Free AI Photo Generator",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            color = ForestGreen
+                        )
+                        Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(999.dp)) {
+                            Text(
+                                text = "0 TOKENS",
+                                color = SuccessGreen,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = prompt,
+                        onValueChange = { prompt = it },
+                        label = { Text("Describe the photo") },
+                        placeholder = { Text("e.g. Royal blue chanderi kurti on ivory backdrop") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Text("Style", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkMuted)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ImageGenClient.STYLES.forEach { style ->
+                            FilterChip(
+                                selected = selectedStyle == style,
+                                onClick = { selectedStyle = style },
+                                label = { Text(style, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BronzeSoft,
+                                    selectedLabelColor = InkDark
+                                )
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ImageGenClient.MODEL_OPTIONS.forEach { (id, label) ->
+                                FilterChip(
+                                    selected = selectedModelId == id,
+                                    onClick = { selectedModelId = id },
+                                    label = { Text(label, fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = ForestGreenSoft,
+                                        selectedLabelColor = ForestGreen
+                                    )
+                                )
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ImageGenClient.ASPECT_OPTIONS.forEach { aspect ->
+                                FilterChip(
+                                    selected = selectedAspect == aspect,
+                                    onClick = { selectedAspect = aspect },
+                                    label = { Text(aspect, fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = ForestGreen,
+                                        selectedLabelColor = Color.White
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (prompt.isBlank()) {
+                                    onNotify("Enter a photo prompt first")
+                                    return@Button
+                                }
+                                isGenerating = true
+                                scope.launch {
+                                    val result = ImageGenClient.generateFreePhoto(
+                                        context = context,
+                                        prompt = prompt,
+                                        style = selectedStyle,
+                                        modelId = selectedModelId,
+                                        aspect = selectedAspect,
+                                        category = "AI Generated"
+                                    )
+                                    isGenerating = false
+                                    result.onSuccess {
+                                        onNotify("Free photo generated & saved!")
+                                    }.onFailure { err ->
+                                        onNotify("Generation failed: ${err.message}")
+                                    }
+                                }
+                            },
+                            enabled = !isGenerating,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                        ) {
+                            if (isGenerating) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Generating...")
+                            } else {
+                                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Generate Free Photo")
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { galleryLauncher.launch("image/*") },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, Bronze)
+                        ) {
+                            Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = "Import from Gallery", tint = Bronze, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Search + Category Filters
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search library...") },
+                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = CardSurface,
+                        unfocusedContainerColor = CardSurface,
+                        focusedBorderColor = ForestGreen,
+                        unfocusedBorderColor = HairlineBorder
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ImageGenClient.CATEGORIES.forEach { cat ->
+                        FilterChip(
+                            selected = activeCategory == cat,
+                            onClick = { activeCategory = cat },
+                            label = { Text(cat, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ForestGreen,
+                                selectedLabelColor = Color.White
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        if (filteredAssets.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardSurface),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text("No photos yet", fontWeight = FontWeight.Bold, color = ForestGreen)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Generate a free AI product photo above or import one from your gallery.",
+                            fontSize = 12.sp,
+                            color = InkMuted
+                        )
+                    }
+                }
+            }
+        } else {
+            // 2-column grid rendered cleanly inside LazyColumn rows
+            val rows = filteredAssets.chunked(2)
+            items(rows) { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    pair.forEach { asset ->
+                        MediaAssetCard(
+                            asset = asset,
+                            modifier = Modifier.weight(1f),
+                            onShare = {
+                                ImageGenClient.shareImage(context, asset.filePath)
+                                    .onFailure { onNotify("Share failed: ${it.message}") }
+                            },
+                            onSaveGallery = {
+                                scope.launch {
+                                    ImageGenClient.saveToGallery(context, asset)
+                                        .onSuccess { onNotify("Saved to Gallery (Pictures/LeadCloser)") }
+                                        .onFailure { onNotify("Save failed: ${it.message}") }
+                                }
+                            },
+                            onDelete = {
+                                LeadStore.deleteMedia(context, asset.id)
+                                onNotify("Deleted photo")
+                            }
+                        )
+                    }
+                    if (pair.size == 1) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaAssetCard(
+    asset: MediaAsset,
+    modifier: Modifier = Modifier,
+    onShare: () -> Unit,
+    onSaveGallery: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        border = BorderStroke(1.dp, HairlineBorder)
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(if (asset.aspect == "1:1") 1f else 0.75f)
+            ) {
+                LocalFileImage(
+                    filePath = asset.filePath,
+                    contentDescription = asset.prompt,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(color = Color.Black.copy(alpha = 0.62f), shape = RoundedCornerShape(4.dp)) {
+                        Text(
+                            text = asset.aspect,
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                    Surface(color = ForestGreen.copy(alpha = 0.85f), shape = RoundedCornerShape(4.dp)) {
+                        Text(
+                            text = asset.category.take(10),
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+
+            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = asset.prompt.ifBlank { asset.style },
+                    fontSize = 11.sp,
+                    color = InkDark,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Button(
+                    onClick = onShare,
+                    modifier = Modifier.fillMaxWidth().height(30.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                ) {
+                    Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Share to Chat", fontSize = 10.sp)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(
+                        onClick = onSaveGallery,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        modifier = Modifier.height(26.dp)
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(2.dp))
+                        Text("Gallery", fontSize = 10.sp)
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(26.dp)) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete", tint = ErrorRed, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalFileImage(
+    filePath: String,
+    contentDescription: String,
+    modifier: Modifier = Modifier
+) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = filePath) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val f = File(filePath)
+                if (!f.exists()) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(f.absolutePath, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > 800 || bounds.outHeight / sample > 800) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeFile(f.absolutePath, opts)
+            }.getOrNull()
+        }
+    }
+
+    val current = bitmap
+    if (current != null) {
+        Image(
+            bitmap = current.asImageBitmap(),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier.background(SoftSand),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, tint = InkMuted)
         }
     }
 }
@@ -1382,6 +1972,8 @@ private fun SettingsScreen(
     var ownHandles by remember(settings.ownHandles) { mutableStateOf(settings.ownHandles) }
     var pricingInfo by remember(settings.pricingInfo) { mutableStateOf(settings.pricingInfo) }
     var pauseOnLowQuota by remember(settings.pauseOnLowQuota) { mutableStateOf(settings.pauseOnLowQuota) }
+    var replyDelaySeconds by remember(settings.replyDelaySeconds) { mutableIntStateOf(settings.replyDelaySeconds) }
+    var autoQueueDelayedReply by remember(settings.autoQueueDelayedReply) { mutableStateOf(settings.autoQueueDelayedReply) }
     var totalQuotaInput by remember(quota.totalQuota) { mutableStateOf(quota.totalQuota.toString()) }
 
     var showKey by remember { mutableStateOf(false) }
@@ -1412,7 +2004,9 @@ private fun SettingsScreen(
             pricingInfo = pricingInfo.trim(),
             pauseOnLowQuota = pauseOnLowQuota,
             freeModelsOnly = freeOnly,
-            detectedProvider = detected
+            detectedProvider = detected,
+            replyDelaySeconds = replyDelaySeconds,
+            autoQueueDelayedReply = autoQueueDelayedReply
         )
     }
 
@@ -1477,15 +2071,12 @@ private fun SettingsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) {
-                    Text("Cancel")
-                }
+                TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
             }
         )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 4 Category Filter Chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1503,9 +2094,7 @@ private fun SettingsScreen(
                 FilterChip(
                     selected = activeSection == section,
                     onClick = { activeSection = section },
-                    leadingIcon = {
-                        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
-                    },
+                    leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text(section.label, fontSize = 12.sp) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = ForestGreen,
@@ -1525,7 +2114,6 @@ private fun SettingsScreen(
         ) {
             when (activeSection) {
                 SettingsSection.AI_MODELS -> {
-                    // Provider Profiles Card
                     if (profiles.isNotEmpty()) {
                         Card(
                             shape = RoundedCornerShape(16.dp),
@@ -1537,12 +2125,7 @@ private fun SettingsScreen(
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(
-                                    text = "Saved Provider Profiles",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    color = ForestGreen
-                                )
+                                Text("Saved Provider Profiles", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestGreen)
                                 profiles.forEach { p ->
                                     val isActive = settings.activeProfileId == p.id ||
                                         (settings.apiBaseUrl == p.baseUrl && settings.apiKey == p.apiKey && p.baseUrl.isNotBlank())
@@ -1566,23 +2149,12 @@ private fun SettingsScreen(
                                         border = BorderStroke(1.dp, if (isActive) ForestGreen else HairlineBorder)
                                     ) {
                                         Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = p.name,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    fontSize = 13.sp,
-                                                    color = InkDark
-                                                )
-                                                Text(
-                                                    text = p.detectedCompany,
-                                                    fontSize = 11.sp,
-                                                    color = Bronze
-                                                )
+                                                Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkDark)
+                                                Text(p.detectedCompany, fontSize = 11.sp, color = Bronze)
                                             }
                                             IconButton(
                                                 onClick = {
@@ -1591,12 +2163,7 @@ private fun SettingsScreen(
                                                 },
                                                 modifier = Modifier.size(28.dp)
                                             ) {
-                                                Icon(
-                                                    Icons.Outlined.DeleteOutline,
-                                                    contentDescription = "Delete profile",
-                                                    tint = InkMuted,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
+                                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete profile", tint = InkMuted, modifier = Modifier.size(16.dp))
                                             }
                                         }
                                     }
@@ -1605,7 +2172,6 @@ private fun SettingsScreen(
                         }
                     }
 
-                    // Active Endpoint & Sync Card
                     val detectedLabel = if (apiBaseUrl.isNotBlank() || apiKey.isNotBlank()) {
                         ProviderDetector.detectCompany(apiBaseUrl, apiKey, syncedModels)
                     } else "Custom"
@@ -1616,25 +2182,14 @@ private fun SettingsScreen(
                         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                         border = BorderStroke(1.dp, HairlineBorder)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "AI Provider & Models",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    color = ForestGreen
-                                )
-                                Surface(
-                                    color = BronzeSoft,
-                                    shape = RoundedCornerShape(999.dp)
-                                ) {
+                                Text("AI Provider & Models", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
+                                Surface(color = BronzeSoft, shape = RoundedCornerShape(999.dp)) {
                                     Text(
                                         text = detectedLabel,
                                         color = Bronze,
@@ -1653,7 +2208,6 @@ private fun SettingsScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-
                             OutlinedTextField(
                                 value = apiBaseUrl,
                                 onValueChange = { apiBaseUrl = it },
@@ -1662,7 +2216,6 @@ private fun SettingsScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-
                             OutlinedTextField(
                                 value = apiKey,
                                 onValueChange = { apiKey = it },
@@ -1677,7 +2230,6 @@ private fun SettingsScreen(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             )
-
                             OutlinedTextField(
                                 value = model,
                                 onValueChange = { model = it },
@@ -1686,10 +2238,7 @@ private fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
                                         val updated = buildCurrentSettings(detectedLabel)
@@ -1703,7 +2252,6 @@ private fun SettingsScreen(
                                 ) {
                                     Text("Save & Sync")
                                 }
-
                                 OutlinedButton(
                                     onClick = {
                                         val saved = LeadStore.upsertProfile(
@@ -1747,7 +2295,6 @@ private fun SettingsScreen(
                         }
                     }
 
-                    // Synced Models List with Free Only Toggle
                     if (syncedModels.isNotEmpty()) {
                         val visibleModels = if (freeOnly) syncedModels.filter { it.isFree } else syncedModels
                         Card(
@@ -1756,21 +2303,13 @@ private fun SettingsScreen(
                             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                             border = BorderStroke(1.dp, HairlineBorder)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "Synced Models (${visibleModels.size})",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = ForestGreen
-                                    )
+                                    Text("Synced Models (${visibleModels.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestGreen)
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text("Free Only", fontSize = 12.sp, color = InkMuted)
                                         Spacer(Modifier.width(6.dp))
@@ -1780,14 +2319,10 @@ private fun SettingsScreen(
                                                 freeOnly = it
                                                 onSaveSettings(buildCurrentSettings().copy(freeModelsOnly = it))
                                             },
-                                            colors = SwitchDefaults.colors(
-                                                checkedThumbColor = Color.White,
-                                                checkedTrackColor = ForestGreen
-                                            )
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
                                         )
                                     }
                                 }
-
                                 visibleModels.take(30).forEach { m ->
                                     val selected = m.id == model
                                     Surface(
@@ -1801,33 +2336,15 @@ private fun SettingsScreen(
                                         border = BorderStroke(1.dp, if (selected) ForestGreen else HairlineBorder)
                                     ) {
                                         Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            Text(
-                                                text = m.id,
-                                                fontSize = 12.sp,
-                                                color = InkDark,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
+                                            Text(m.id, fontSize = 12.sp, color = InkDark, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                             if (m.isFree) {
                                                 Spacer(Modifier.width(6.dp))
-                                                Surface(
-                                                    color = SuccessGreenSoft,
-                                                    shape = RoundedCornerShape(4.dp)
-                                                ) {
-                                                    Text(
-                                                        text = "FREE",
-                                                        color = SuccessGreen,
-                                                        fontSize = 9.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                                    )
+                                                Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(4.dp)) {
+                                                    Text("FREE", color = SuccessGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                                                 }
                                             }
                                         }
@@ -1845,33 +2362,16 @@ private fun SettingsScreen(
                         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                         border = BorderStroke(1.dp, if (quota.isLowQuota) ErrorRed else Bronze)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Quota Manager",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    color = ForestGreen
-                                )
+                                Text("Quota Manager", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
                                 if (remoteQuota?.isAutoDetected == true) {
-                                    Surface(
-                                        color = SuccessGreenSoft,
-                                        shape = RoundedCornerShape(999.dp)
-                                    ) {
-                                        Text(
-                                            text = "Auto-Detected",
-                                            color = SuccessGreen,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
+                                    Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(999.dp)) {
+                                        Text("Auto-Detected", color = SuccessGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
                                     }
                                 } else {
                                     Text(
@@ -1884,38 +2384,18 @@ private fun SettingsScreen(
                             }
 
                             if (remoteQuota?.isAutoDetected == true) {
-                                Surface(
-                                    color = ForestGreenSoft,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = "Live Provider Quota (${remoteQuota.source})",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = ForestGreen
-                                        )
+                                Surface(color = ForestGreenSoft, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("Live Provider Quota (${remoteQuota.source})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ForestGreen)
                                         if (remoteQuota.balanceLabel.isNotBlank()) {
                                             Text("Balance: ${remoteQuota.balanceLabel}", fontSize = 12.sp, color = InkDark)
                                         }
                                         if (remoteQuota.remainingTokens != null) {
                                             val limitStr = remoteQuota.limitTokens?.let { " / ${QuotaStats.formatCompact(it)}" }.orEmpty()
-                                            Text(
-                                                "Tokens remaining: ${QuotaStats.formatCompact(remoteQuota.remainingTokens)}$limitStr",
-                                                fontSize = 12.sp,
-                                                color = InkDark
-                                            )
+                                            Text("Tokens remaining: ${QuotaStats.formatCompact(remoteQuota.remainingTokens)}$limitStr", fontSize = 12.sp, color = InkDark)
                                         }
                                         if (remoteQuota.remainingRequests != null) {
-                                            Text(
-                                                "Requests remaining: ${remoteQuota.remainingRequests}",
-                                                fontSize = 12.sp,
-                                                color = InkDark
-                                            )
+                                            Text("Requests remaining: ${remoteQuota.remainingRequests}", fontSize = 12.sp, color = InkDark)
                                         }
                                     }
                                 }
@@ -1923,35 +2403,17 @@ private fun SettingsScreen(
 
                             LinearProgressIndicator(
                                 progress = { quota.usedFraction },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(999.dp)),
+                                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(999.dp)),
                                 color = if (quota.isLowQuota) ErrorRed else ForestGreen,
                                 trackColor = SoftSand
                             )
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "Local: ${QuotaStats.formatCompact(quota.usedTokens)} / ${QuotaStats.formatCompact(quota.totalQuota)}",
-                                    fontSize = 12.sp,
-                                    color = InkDark
-                                )
-                                Text(
-                                    text = "Today: ${QuotaStats.formatCompact(quota.todayUsedTokens)} (${quota.totalRequests} req)",
-                                    fontSize = 12.sp,
-                                    color = InkMuted
-                                )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Local: ${QuotaStats.formatCompact(quota.usedTokens)} / ${QuotaStats.formatCompact(quota.totalQuota)}", fontSize = 12.sp, color = InkDark)
+                                Text("Today: ${QuotaStats.formatCompact(quota.todayUsedTokens)} (${quota.totalRequests} req)", fontSize = 12.sp, color = InkMuted)
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = totalQuotaInput,
                                     onValueChange = { totalQuotaInput = it.filter { ch -> ch.isDigit() } },
@@ -1963,24 +2425,18 @@ private fun SettingsScreen(
                                 Button(
                                     onClick = {
                                         val parsed = totalQuotaInput.toLongOrNull()
-                                        if (parsed == null || parsed < 1_000L) {
-                                            onNotify("Enter a valid quota (>= 1000)")
-                                        } else {
+                                        if (parsed == null || parsed < 1_000L) onNotify("Enter a valid quota (>= 1000)")
+                                        else {
                                             LeadStore.updateTotalQuota(context, parsed)
                                             onNotify("Total quota updated")
                                         }
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
                                     shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text("Set")
-                                }
+                                ) { Text("Set") }
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = {
                                         val target = buildCurrentSettings()
@@ -2009,7 +2465,6 @@ private fun SettingsScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text(if (isRefreshingQuota) "Checking..." else "Refresh Quota", fontSize = 12.sp)
                                 }
-
                                 OutlinedButton(
                                     onClick = {
                                         LeadStore.resetQuotaUsage(context)
@@ -2017,34 +2472,20 @@ private fun SettingsScreen(
                                     },
                                     shape = RoundedCornerShape(8.dp),
                                     border = BorderStroke(1.dp, Bronze)
-                                ) {
-                                    Text("Reset", fontSize = 12.sp, color = InkDark)
-                                }
+                                ) { Text("Reset", fontSize = 12.sp, color = InkDark) }
                             }
 
                             HorizontalDivider(color = BronzeDividerColor)
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Pause Auto-AI < 5%",
-                                    fontSize = 13.sp,
-                                    color = InkDark,
-                                    modifier = Modifier.weight(1f)
-                                )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Pause Auto-AI < 5%", fontSize = 13.sp, color = InkDark, modifier = Modifier.weight(1f))
                                 Switch(
                                     checked = pauseOnLowQuota,
                                     onCheckedChange = { checked ->
                                         pauseOnLowQuota = checked
                                         onSaveSettings(buildCurrentSettings().copy(pauseOnLowQuota = checked))
                                     },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Color.White,
-                                        checkedTrackColor = ForestGreen
-                                    )
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
                                 )
                             }
                         }
@@ -2058,46 +2499,26 @@ private fun SettingsScreen(
                         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                         border = BorderStroke(1.dp, HairlineBorder)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "Business Profile",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp,
-                                color = ForestGreen
-                            )
-
-                            OutlinedTextField(
-                                value = demoUrl,
-                                onValueChange = { demoUrl = it },
-                                label = { Text("Demo URL") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Business Profile", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
+                            OutlinedTextField(value = demoUrl, onValueChange = { demoUrl = it }, label = { Text("Demo URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                             OutlinedTextField(
                                 value = ownHandles,
                                 onValueChange = { ownHandles = it },
                                 label = { Text("My Own Account Names / Handles") },
                                 placeholder = { Text("Comma-separated (prevents AI from using your own name)") },
-                                singleLine = false,
                                 maxLines = 2,
                                 modifier = Modifier.fillMaxWidth()
                             )
-
                             OutlinedTextField(
                                 value = pricingInfo,
                                 onValueChange = { pricingInfo = it },
                                 label = { Text("My Pricing & Offer Info") },
                                 placeholder = { Text("Website price, admin panel add-on, delivery time, hosting note...") },
-                                singleLine = false,
                                 minLines = 3,
                                 maxLines = 6,
                                 modifier = Modifier.fillMaxWidth()
                             )
-
                             Button(
                                 onClick = {
                                     onSaveSettings(buildCurrentSettings())
@@ -2106,16 +2527,11 @@ private fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
-                            ) {
-                                Text("Save Business Profile")
-                            }
+                            ) { Text("Save Business Profile") }
 
                             HorizontalDivider(color = BronzeDividerColor)
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = {
                                         val json = LeadStore.exportBusinessProfileJson(context)
@@ -2131,7 +2547,6 @@ private fun SettingsScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Export JSON", fontSize = 12.sp)
                                 }
-
                                 OutlinedButton(
                                     onClick = { showImportDialog = true },
                                     modifier = Modifier.weight(1f),
@@ -2148,41 +2563,76 @@ private fun SettingsScreen(
                 }
 
                 SettingsSection.AUTOMATION -> {
+                    // Direct Reply Delay Timer Card
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        border = BorderStroke(1.dp, BronzeDividerColor)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Direct Reply & Delay Timer", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
+                            Text("Reply Delay", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkMuted)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AppSettings.REPLY_DELAY_OPTIONS.forEach { sec ->
+                                    FilterChip(
+                                        selected = replyDelaySeconds == sec,
+                                        onClick = {
+                                            replyDelaySeconds = sec
+                                            onSaveSettings(buildCurrentSettings().copy(replyDelaySeconds = sec))
+                                            onNotify("Reply delay: ${AppSettings.formatDelayLabel(sec)}")
+                                        },
+                                        label = { Text(AppSettings.formatDelayLabel(sec), fontSize = 12.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ForestGreen,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-Queue Delayed Reply", fontSize = 13.sp, color = InkDark)
+                                    Text("Queues first AI reply when RemoteInput is active (off by default).", fontSize = 11.sp, color = InkMuted)
+                                }
+                                Switch(
+                                    checked = autoQueueDelayedReply,
+                                    onCheckedChange = { checked ->
+                                        autoQueueDelayedReply = checked
+                                        onSaveSettings(buildCurrentSettings().copy(autoQueueDelayedReply = checked))
+                                    },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
+                                )
+                            }
+                        }
+                    }
+
                     Card(
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(containerColor = CardSurface),
                         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                         border = BorderStroke(1.dp, HairlineBorder)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Listener & Background Health",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    color = ForestGreen
-                                )
+                                Text("Listener & Background Health", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
                                 Surface(
                                     color = if (isListenerActive) SuccessGreenSoft else Color(0xFFFBE9E7),
                                     shape = RoundedCornerShape(999.dp)
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isListenerActive) SuccessGreen else ErrorRed)
-                                        )
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (isListenerActive) SuccessGreen else ErrorRed))
                                         Spacer(Modifier.width(5.dp))
                                         Text(
                                             text = if (isListenerActive) "Connected" else "Not Connected",
@@ -2201,11 +2651,8 @@ private fun SettingsScreen(
                                             context,
                                             Manifest.permission.POST_NOTIFICATIONS
                                         ) == PackageManager.PERMISSION_GRANTED
-                                        if (alreadyGranted) {
-                                            onNotify("Notification permission already granted")
-                                        } else {
-                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                        }
+                                        if (alreadyGranted) onNotify("Notification permission already granted")
+                                        else notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                     } else {
                                         onNotify("Not required below Android 13")
                                     }
@@ -2221,26 +2668,18 @@ private fun SettingsScreen(
 
                             Button(
                                 onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                                    }.onFailure {
-                                        onNotify("Unable to open Notification Listener settings")
-                                    }
+                                    runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                                        .onFailure { onNotify("Unable to open Notification Listener settings") }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
-                            ) {
-                                Text("Open Notification Listener Settings")
-                            }
+                            ) { Text("Open Notification Listener Settings") }
 
                             OutlinedButton(
                                 onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                    }.onFailure {
-                                        onNotify("Unable to open Battery Optimization settings")
-                                    }
+                                    runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                                        .onFailure { onNotify("Unable to open Battery Optimization settings") }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(10.dp),
@@ -2260,22 +2699,13 @@ private fun SettingsScreen(
                         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
                         border = BorderStroke(1.dp, Bronze)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Instant Pipeline Test", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = InkDark)
                             Text(
-                                text = "Instant Pipeline Test",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp,
-                                color = InkDark
-                            )
-                            Text(
-                                text = "Sends \"Bhai website ka price kya hai?\" through your configured AI endpoint, tracks tokens, and fires a local alert if classified as a lead.",
+                                "Sends \"Bhai website ka price kya hai?\" through your configured AI endpoint, tracks tokens, and fires a local alert if classified as a lead.",
                                 fontSize = 13.sp,
                                 color = InkMuted
                             )
-
                             Button(
                                 onClick = {
                                     val updated = buildCurrentSettings()
@@ -2309,11 +2739,7 @@ private fun SettingsScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = Bronze)
                             ) {
                                 if (isTesting) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(16.dp)
-                                    )
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(8.dp))
                                     Text("Testing...")
                                 } else {
@@ -2334,10 +2760,7 @@ private fun SettingsScreen(
 
 @Composable
 private fun PlatformBadge(platform: String) {
-    Surface(
-        color = ForestGreenSoft,
-        shape = RoundedCornerShape(6.dp)
-    ) {
+    Surface(color = ForestGreenSoft, shape = RoundedCornerShape(6.dp)) {
         Text(
             text = platform,
             color = ForestGreen,
@@ -2350,10 +2773,7 @@ private fun PlatformBadge(platform: String) {
 
 @Composable
 private fun StatusBadge(status: LeadStatus) {
-    Surface(
-        color = BronzeSoft,
-        shape = RoundedCornerShape(6.dp)
-    ) {
+    Surface(color = BronzeSoft, shape = RoundedCornerShape(6.dp)) {
         Text(
             text = status.label,
             color = InkDark,
@@ -2366,34 +2786,17 @@ private fun StatusBadge(status: LeadStatus) {
 
 @Composable
 private fun EmptyStateCard(title: String, subtitle: String) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = CardSurface),
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             border = BorderStroke(1.dp, HairlineBorder)
         ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = ForestGreen
-                )
+            Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = ForestGreen)
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = InkMuted
-                )
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = InkMuted)
             }
         }
     }

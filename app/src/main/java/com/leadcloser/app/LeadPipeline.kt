@@ -1,5 +1,6 @@
 package com.leadcloser.app
 
+import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import java.util.UUID
@@ -20,6 +21,8 @@ object LeadPipeline {
         sender: String,
         text: String,
         contentIntent: PendingIntent? = null,
+        replyAction: Notification.Action? = null,
+        notificationKey: String? = null,
         bypassDedupe: Boolean = false,
         bypassQuotaPause: Boolean = false
     ): PipelineOutcome {
@@ -82,6 +85,17 @@ object LeadPipeline {
 
         val saved = LeadStore.upsertLead(context, incomingLead)
         LeadStore.putPendingIntent(saved.id, contentIntent)
+        DirectReplyManager.registerAction(saved.id, notificationKey, replyAction)
+
+        if (settings.autoQueueDelayedReply && replyAction != null && saved.replies.isNotEmpty()) {
+            val delaySec = if (settings.replyDelaySeconds > 0) settings.replyDelaySeconds else 15
+            DirectReplyManager.scheduleOrSend(
+                context = context,
+                lead = saved,
+                text = saved.replies.first(),
+                delaySecondsOverride = delaySec
+            )
+        }
 
         NotificationHelper.showLeadAlert(
             context = context,

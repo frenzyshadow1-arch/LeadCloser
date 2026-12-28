@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,6 +22,7 @@ object LeadStore {
     private const val KEY_PROFILES = "provider_profiles_json"
     private const val KEY_MODELS = "synced_models_json"
     private const val KEY_REMOTE_QUOTA = "remote_quota_json"
+    private const val KEY_MEDIA = "media_library_json"
 
     private const val KEY_API_BASE_URL = "api_base_url"
     private const val KEY_API_KEY = "api_key"
@@ -33,6 +35,8 @@ object LeadStore {
     private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
     private const val KEY_FREE_MODELS_ONLY = "free_models_only"
     private const val KEY_THINK_MODE = "think_mode"
+    private const val KEY_REPLY_DELAY_SECONDS = "reply_delay_seconds"
+    private const val KEY_AUTO_QUEUE_REPLY = "auto_queue_delayed_reply"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
     private const val KEY_USED_TOKENS = "quota_used"
@@ -67,6 +71,9 @@ object LeadStore {
 
     private val _modelsFlow = MutableStateFlow<List<ModelInfo>>(emptyList())
     val modelsFlow: StateFlow<List<ModelInfo>> = _modelsFlow.asStateFlow()
+
+    private val _mediaFlow = MutableStateFlow<List<MediaAsset>>(emptyList())
+    val mediaFlow: StateFlow<List<MediaAsset>> = _mediaFlow.asStateFlow()
 
     private val _settingsFlow = MutableStateFlow(AppSettings())
     val settingsFlow: StateFlow<AppSettings> = _settingsFlow.asStateFlow()
@@ -114,7 +121,9 @@ object LeadStore {
             detectedProvider = detected,
             activeProfileId = p.getString(KEY_ACTIVE_PROFILE_ID, "")?.trim().orEmpty(),
             freeModelsOnly = p.getBoolean(KEY_FREE_MODELS_ONLY, false),
-            thinkMode = p.getBoolean(KEY_THINK_MODE, false)
+            thinkMode = p.getBoolean(KEY_THINK_MODE, false),
+            replyDelaySeconds = p.getInt(KEY_REPLY_DELAY_SECONDS, 0),
+            autoQueueDelayedReply = p.getBoolean(KEY_AUTO_QUEUE_REPLY, false)
         )
         _settingsFlow.value = settings
         return settings
@@ -135,7 +144,8 @@ object LeadStore {
             demoUrl = settings.demoUrl.trim().ifEmpty { AppSettings.DEFAULT_DEMO_URL },
             ownHandles = settings.ownHandles.trim(),
             pricingInfo = settings.pricingInfo.trim(),
-            detectedProvider = provider
+            detectedProvider = provider,
+            replyDelaySeconds = settings.replyDelaySeconds.coerceIn(0, 120)
         )
         prefs(context).edit()
             .putString(KEY_API_BASE_URL, normalized.apiBaseUrl)
@@ -149,9 +159,82 @@ object LeadStore {
             .putString(KEY_ACTIVE_PROFILE_ID, normalized.activeProfileId)
             .putBoolean(KEY_FREE_MODELS_ONLY, normalized.freeModelsOnly)
             .putBoolean(KEY_THINK_MODE, normalized.thinkMode)
+            .putInt(KEY_REPLY_DELAY_SECONDS, normalized.replyDelaySeconds)
+            .putBoolean(KEY_AUTO_QUEUE_REPLY, normalized.autoQueueDelayedReply)
             .apply()
         _settingsFlow.value = normalized
         return normalized
+    }
+
+    // --- Media Library ---
+    fun refreshMedia(context: Context): List<MediaAsset> {
+        val loaded = synchronized(lock) { readMediaLocked(context) }
+        _mediaFlow.value = loaded
+        return loaded
+    }
+
+    fun addMedia(context: Context, asset: MediaAsset) {
+        val updated = synchronized(lock) {
+            val current = readMediaLocked(context).toMutableList()
+            current.add(0, asset)
+            writeMediaLocked(context, current)
+            current
+        }
+        _mediaFlow.value = updated
+    }
+
+    fun deleteMedia(context: Context, assetId: String) {
+        val updated = synchronized(lock) {
+            val current = readMediaLocked(context)
+            val target = current.firstOrNull { it.id == assetId }
+            if (target != null && target.filePath.isNotBlank()) {
+                runCatching { File(target.filePath).delete() }
+            }
+            val next = current.filterNot { it.id == assetId }
+            writeMediaLocked(context, next)
+            next
+        }
+        _mediaFlow.value = updated
+    }
+
+    private fun readMediaLocked(context: Context): List<MediaAsset> {
+        val raw = prefs(context).getString(KEY_MEDIA, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        val list = ArrayList<MediaAsset>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val path = obj.optString("filePath")
+            if (path.isBlank() || !File(path).exists()) continue
+            list.add(
+                MediaAsset(
+                    id = obj.optString("id"),
+                    prompt = obj.optString("prompt"),
+                    category = obj.optString("category", "AI Generated"),
+                    style = obj.optString("style", "Boutique Product"),
+                    aspect = obj.optString("aspect", "3:4"),
+                    filePath = path,
+                    createdAt = obj.optLong("createdAt", 0L)
+                )
+            )
+        }
+        return list.sortedByDescending { it.createdAt }
+    }
+
+    private fun writeMediaLocked(context: Context, assets: List<MediaAsset>) {
+        val arr = JSONArray()
+        assets.forEach { a ->
+            arr.put(
+                JSONObject()
+                    .put("id", a.id)
+                    .put("prompt", a.prompt)
+                    .put("category", a.category)
+                    .put("style", a.style)
+                    .put("aspect", a.aspect)
+                    .put("filePath", a.filePath)
+                    .put("createdAt", a.createdAt)
+            )
+        }
+        prefs(context).edit().putString(KEY_MEDIA, arr.toString()).apply()
     }
 
     // --- Business Profile Export/Import (strictly NO API keys) ---
@@ -433,7 +516,7 @@ object LeadStore {
             .apply()
     }
 
-    // --- Leads (Grouped by platform + senderName with last 6 messages) ---
+    // --- Leads ---
     fun refreshLeads(context: Context): List<LeadItem> {
         val loaded = synchronized(lock) { readLeadsLocked(context) }
         _leadsFlow.value = loaded
@@ -447,6 +530,26 @@ object LeadStore {
                     it.sender.equals(sender.trim(), ignoreCase = true)
             }
         }
+    }
+
+    fun appendSentReplyToLead(context: Context, leadId: String, replyText: String) {
+        val updated = synchronized(lock) {
+            val current = readLeadsLocked(context).map { lead ->
+                if (lead.id == leadId) {
+                    val base = lead.messageHistory.ifEmpty {
+                        listOfNotNull(lead.message.takeIf { it.isNotBlank() })
+                    }
+                    lead.copy(
+                        status = LeadStatus.REPLIED,
+                        messageHistory = (base + "You: ${replyText.trim()}").takeLast(MAX_MESSAGE_HISTORY),
+                        timestampMs = System.currentTimeMillis()
+                    )
+                } else lead
+            }
+            writeLeadsLocked(context, current)
+            current
+        }
+        _leadsFlow.value = updated
     }
 
     fun upsertLead(context: Context, incoming: LeadItem): LeadItem {
@@ -503,6 +606,7 @@ object LeadStore {
 
     fun deleteLead(context: Context, leadId: String) {
         removePendingIntent(leadId)
+        DirectReplyManager.removeActionForLead(leadId)
         val updated = synchronized(lock) {
             val current = readLeadsLocked(context).filterNot { it.id == leadId }
             writeLeadsLocked(context, current)
@@ -656,6 +760,8 @@ object LeadStore {
                     content = obj.optString("content"),
                     totalTokens = obj.optInt("totalTokens", 0),
                     appliedActions = actions,
+                    imagePath = obj.optString("imagePath", ""),
+                    imageAssetId = obj.optString("imageAssetId", ""),
                     timestampMs = obj.optLong("timestampMs", 0L)
                 )
             )
@@ -674,6 +780,8 @@ object LeadStore {
                 .put("content", msg.content)
                 .put("totalTokens", msg.totalTokens)
                 .put("appliedActions", actionsArr)
+                .put("imagePath", msg.imagePath)
+                .put("imageAssetId", msg.imageAssetId)
                 .put("timestampMs", msg.timestampMs)
             arr.put(obj)
         }

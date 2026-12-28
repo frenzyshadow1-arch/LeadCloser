@@ -54,6 +54,8 @@ class LeadNotificationListener : NotificationListenerService() {
         if (isNoiseMessage(extracted.text)) return
 
         val pendingIntent = notification.contentIntent
+        val replyAction = DirectReplyManager.extractReplyAction(notification)
+        val notificationKey = sbn.key
 
         serviceScope.launch {
             LeadPipeline.processIncomingMessage(
@@ -62,9 +64,16 @@ class LeadNotificationListener : NotificationListenerService() {
                 sender = extracted.sender,
                 text = extracted.text,
                 contentIntent = pendingIntent,
+                replyAction = replyAction,
+                notificationKey = notificationKey,
                 bypassDedupe = false
             )
         }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        super.onNotificationRemoved(sbn)
+        DirectReplyManager.removeByNotificationKey(sbn?.key)
     }
 
     override fun onDestroy() {
