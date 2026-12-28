@@ -1,0 +1,22 @@
+# Local & IDE
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Gradle & Build
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Secrets & Signing
+*.jks
+*.keystore
+*.p12
+.env
+.env.*
+secrets*
+google-services.json
