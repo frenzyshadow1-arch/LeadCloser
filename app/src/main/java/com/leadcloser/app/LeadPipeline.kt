@@ -51,6 +51,10 @@ object LeadPipeline {
             recentHistory = recentHistory
         )
 
+        if (result.remoteQuota != null) {
+            LeadStore.saveRemoteQuota(context, result.remoteQuota)
+        }
+
         if (result.usage.totalTokens > 0) {
             LeadStore.recordTokenUsage(context, result.usage.totalTokens)
         }

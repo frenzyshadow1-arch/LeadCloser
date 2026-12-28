@@ -9,8 +9,17 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 object AiClient {
+
+    private val THINK_TAG_REGEX = Regex("(?s)<think>.*?</think>")
+    private val APP_ACTION_REGEX = Regex("(?s)<APP_ACTION>\\s*(.*?)\\s*</APP_ACTION>")
+
+    private fun normalizedRootBaseUrl(rawBaseUrl: String): String {
+        val trimmed = rawBaseUrl.trim().trimEnd('/')
+        return trimmed.removeSuffix("/chat/completions").removeSuffix("/models").trimEnd('/')
+    }
 
     suspend fun classifyAndDraft(
         settings: AppSettings,
@@ -73,11 +82,12 @@ object AiClient {
                 summary = "",
                 replies = emptyList(),
                 usage = response.usage,
+                remoteQuota = response.remoteQuota,
                 error = response.error
             )
         }
 
-        parseModelJson(response.content, settings.demoUrl, response.usage)
+        parseModelJson(response.content, settings.demoUrl, response.usage, response.remoteQuota)
     }
 
     suspend fun chat(
@@ -97,10 +107,25 @@ object AiClient {
 
         val systemPrompt = """
             You are LeadCloser AI, a sharp Hinglish freelance & sales closing assistant for an Indian web/bot development studio.
+            Current Model: ${settings.model}
             Demo link: ${settings.demoUrl}
+            Think Mode: ${if (enableThinking) "ON" else "OFF"}
             $handleNote
             $pricingNote
             Help draft polite, persuasive Hinglish replies, handle price objections, write follow-ups, and close deals concisely.
+
+            APP CONTROL (IMPORTANT):
+            If the user explicitly asks to change an app setting (in Hindi, Hinglish, or English), confirm briefly AND append a hidden action tag at the very end of your reply:
+            <APP_ACTION>{"action":"ACTION_NAME","value":"NEW_VALUE"}</APP_ACTION>
+            Supported ACTION_NAME values:
+            - update_pricing (value = full new pricing & offer text)
+            - update_demo_url (value = new https:// URL)
+            - add_own_handle (value = handle/name to add)
+            - set_think_mode (value = "true" or "false")
+            - set_model (value = exact model id)
+            - set_quota (value = total quota integer tokens, e.g. "5000000")
+            - reset_quota (value = "true")
+            Never include <APP_ACTION> unless the user asked to update a setting.
         """.trimIndent()
 
         val messagesArray = JSONArray().apply {
@@ -119,18 +144,261 @@ object AiClient {
         )
 
         if (response.error != null) {
-            AiChatResult(content = "", usage = response.usage, error = response.error)
-        } else {
-            val cleaned = response.content
-                .replace(Regex("(?s)<think>.*?</think>"), "")
-                .trim()
-            AiChatResult(content = cleaned, usage = response.usage)
+            return@withContext AiChatResult(
+                content = "",
+                usage = response.usage,
+                remoteQuota = response.remoteQuota,
+                error = response.error
+            )
         }
+
+        val withoutThink = response.content.replace(THINK_TAG_REGEX, "").trim()
+        val parsedActions = mutableListOf<AppAction>()
+        APP_ACTION_REGEX.findAll(withoutThink).forEach { match ->
+            val rawJson = match.groupValues[1].trim()
+            runCatching {
+                val obj = JSONObject(rawJson)
+                val action = obj.optString("action").trim()
+                val value = obj.optString("value").trim()
+                if (action.isNotEmpty()) {
+                    parsedActions.add(AppAction(action = action, value = value))
+                }
+            }
+        }
+        val cleanReply = withoutThink.replace(APP_ACTION_REGEX, "").trim()
+
+        AiChatResult(
+            content = cleanReply,
+            usage = response.usage,
+            actions = parsedActions,
+            remoteQuota = response.remoteQuota
+        )
+    }
+
+    suspend fun syncModelsAndQuota(settings: AppSettings): SyncResult = withContext(Dispatchers.IO) {
+        val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
+        if (rootBase.isEmpty()) {
+            return@withContext SyncResult(
+                detectedProvider = ProviderDetector.detectCompany("", settings.apiKey),
+                models = emptyList(),
+                error = "API Base URL is empty."
+            )
+        }
+
+        val modelsUrl = "$rootBase/models"
+        var connection: HttpURLConnection? = null
+        var headerQuota: RemoteQuotaSnapshot? = null
+        val models = mutableListOf<ModelInfo>()
+        var errorMsg: String? = null
+
+        try {
+            connection = (URL(modelsUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 20_000
+                setRequestProperty("Accept", "application/json")
+                if (settings.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
+                }
+            }
+
+            val code = connection.responseCode
+            headerQuota = extractQuotaFromHeaders(connection, "Headers")
+
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.let {
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader ->
+                    reader.readText()
+                }
+            }.orEmpty()
+
+            if (code in 200..299) {
+                val root = runCatching { JSONObject(body) }.getOrNull()
+                val dataArr = root?.optJSONArray("data") ?: root?.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until dataArr.length()) {
+                    val item = dataArr.optJSONObject(i) ?: continue
+                    val id = item.optString("id").ifBlank { item.optString("name") }.trim()
+                    if (id.isEmpty()) continue
+                    val owner = item.optString("owned_by")
+                        .ifBlank { item.optString("provider") }
+                        .ifBlank { id.substringBefore("/", "") }
+                        .trim()
+                    val isFree = detectIfFreeModel(id, item)
+                    models.add(ModelInfo(id = id, owner = owner, isFree = isFree))
+                }
+            } else {
+                errorMsg = "Models HTTP $code: ${body.take(160)}"
+            }
+        } catch (e: Exception) {
+            errorMsg = e.message ?: "Failed to sync models"
+        } finally {
+            connection?.disconnect()
+        }
+
+        val detectedProvider = ProviderDetector.detectCompany(rootBase, settings.apiKey, models)
+        val balanceQuota = fetchOptionalBalanceQuota(rootBase, settings.apiKey, detectedProvider)
+        val mergedQuota = mergeRemoteQuota(headerQuota, balanceQuota)
+
+        val sortedModels = models
+            .distinctBy { it.id }
+            .sortedWith(compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) })
+
+        SyncResult(
+            detectedProvider = detectedProvider,
+            models = sortedModels,
+            remoteQuota = mergedQuota,
+            error = errorMsg
+        )
+    }
+
+    suspend fun refreshRemoteQuotaOnly(settings: AppSettings): RemoteQuotaSnapshot? = withContext(Dispatchers.IO) {
+        val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
+        if (rootBase.isEmpty()) return@withContext null
+
+        val detected = ProviderDetector.detectCompany(rootBase, settings.apiKey)
+        val balanceQuota = fetchOptionalBalanceQuota(rootBase, settings.apiKey, detected)
+        if (balanceQuota != null) return@withContext balanceQuota
+
+        // Fallback: probe /models headers safely with short timeout
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("$rootBase/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                setRequestProperty("Accept", "application/json")
+                if (settings.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
+                }
+            }
+            connection.responseCode
+            extractQuotaFromHeaders(connection, "Headers")
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun detectIfFreeModel(id: String, item: JSONObject): Boolean {
+        val lower = id.lowercase(Locale.US)
+        if (lower.contains(":free") || lower.endsWith("-free") || lower.contains("/free")) return true
+        if (item.optBoolean("free", false) || item.optBoolean("is_free", false)) return true
+
+        val pricing = item.optJSONObject("pricing")
+        if (pricing != null) {
+            val promptRaw = pricing.optString("prompt", "").trim()
+            val promptVal = promptRaw.toDoubleOrNull()
+            if (promptRaw == "0" || (promptVal != null && promptVal == 0.0)) return true
+        }
+        return false
+    }
+
+    private fun extractQuotaFromHeaders(
+        connection: HttpURLConnection,
+        source: String
+    ): RemoteQuotaSnapshot? {
+        fun headerLong(name: String): Long? {
+            val raw = connection.getHeaderField(name)?.trim() ?: return null
+            return raw.toLongOrNull() ?: raw.toDoubleOrNull()?.toLong()
+        }
+
+        val remainingTokens = headerLong("x-ratelimit-remaining-tokens")
+        val limitTokens = headerLong("x-ratelimit-limit-tokens")
+        val remainingRequests = headerLong("x-ratelimit-remaining-requests")
+
+        if (remainingTokens == null && limitTokens == null && remainingRequests == null) {
+            return null
+        }
+
+        return RemoteQuotaSnapshot(
+            isAutoDetected = true,
+            source = source,
+            remainingTokens = remainingTokens,
+            limitTokens = limitTokens,
+            remainingRequests = remainingRequests,
+            balanceLabel = "",
+            updatedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun fetchOptionalBalanceQuota(
+        rootBase: String,
+        apiKey: String,
+        detectedProvider: String
+    ): RemoteQuotaSnapshot? {
+        if (apiKey.isBlank()) return null
+        val isOpenRouter = detectedProvider.equals("OpenRouter", ignoreCase = true) ||
+            rootBase.contains("openrouter.ai", ignoreCase = true)
+        if (!isOpenRouter) return null
+
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL("$rootBase/auth/key").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 6_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer $apiKey")
+            }
+            val code = connection.responseCode
+            val headerQuota = extractQuotaFromHeaders(connection, "OpenRouter")
+            if (code !in 200..299) return headerQuota
+
+            val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use {
+                it.readText()
+            }
+            val data = JSONObject(body).optJSONObject("data") ?: return headerQuota
+            val limit = if (data.isNull("limit")) null else data.optDouble("limit", Double.NaN)
+            val usage = data.optDouble("usage", Double.NaN)
+            val remaining = if (limit != null && !limit.isNaN() && !usage.isNaN()) {
+                (limit - usage).coerceAtLeast(0.0)
+            } else null
+
+            val label = when {
+                remaining != null -> "$${String.format(Locale.US, "%.2f", remaining)} left"
+                !usage.isNaN() -> "$${String.format(Locale.US, "%.2f", usage)} used"
+                else -> ""
+            }
+
+            if (label.isEmpty() && headerQuota == null) return null
+            RemoteQuotaSnapshot(
+                isAutoDetected = true,
+                source = "OpenRouter /auth/key",
+                remainingTokens = headerQuota?.remainingTokens,
+                limitTokens = headerQuota?.limitTokens,
+                remainingRequests = headerQuota?.remainingRequests,
+                balanceLabel = label,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun mergeRemoteQuota(
+        first: RemoteQuotaSnapshot?,
+        second: RemoteQuotaSnapshot?
+    ): RemoteQuotaSnapshot? {
+        if (first == null) return second
+        if (second == null) return first
+        return RemoteQuotaSnapshot(
+            isAutoDetected = true,
+            source = second.source.ifBlank { first.source },
+            remainingTokens = second.remainingTokens ?: first.remainingTokens,
+            limitTokens = second.limitTokens ?: first.limitTokens,
+            remainingRequests = second.remainingRequests ?: first.remainingRequests,
+            balanceLabel = second.balanceLabel.ifBlank { first.balanceLabel },
+            updatedAtMs = System.currentTimeMillis()
+        )
     }
 
     private data class RawCompletionResponse(
         val content: String,
         val usage: TokenUsage,
+        val remoteQuota: RemoteQuotaSnapshot? = null,
         val error: String? = null
     )
 
@@ -140,8 +408,8 @@ object AiClient {
         temperature: Double,
         enableThinking: Boolean
     ): RawCompletionResponse {
-        val baseUrl = settings.apiBaseUrl.trim().trimEnd('/')
-        if (baseUrl.isEmpty()) {
+        val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
+        if (rootBase.isEmpty()) {
             return RawCompletionResponse(
                 content = "",
                 usage = TokenUsage(),
@@ -149,11 +417,7 @@ object AiClient {
             )
         }
 
-        val endpoint = if (baseUrl.endsWith("/chat/completions")) {
-            baseUrl
-        } else {
-            "$baseUrl/chat/completions"
-        }
+        val endpoint = "$rootBase/chat/completions"
 
         val payload = JSONObject().apply {
             put("model", settings.model.ifBlank { AppSettings.DEFAULT_MODEL })
@@ -183,6 +447,8 @@ object AiClient {
             }
 
             val code = connection.responseCode
+            val headerQuota = extractQuotaFromHeaders(connection, "Headers")
+
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.let {
                 BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader ->
@@ -194,6 +460,7 @@ object AiClient {
                 return RawCompletionResponse(
                     content = "",
                     usage = TokenUsage(),
+                    remoteQuota = headerQuota,
                     error = "HTTP $code: ${body.take(200)}"
                 )
             }
@@ -221,7 +488,7 @@ object AiClient {
                 )
             }
 
-            return RawCompletionResponse(content = content, usage = usage)
+            return RawCompletionResponse(content = content, usage = usage, remoteQuota = headerQuota)
         } catch (e: Exception) {
             return RawCompletionResponse(
                 content = "",
@@ -236,10 +503,11 @@ object AiClient {
     private fun parseModelJson(
         rawContent: String,
         demoUrl: String,
-        usage: TokenUsage
+        usage: TokenUsage,
+        remoteQuota: RemoteQuotaSnapshot?
     ): AiClassificationResult {
         val cleaned = rawContent
-            .replace(Regex("(?s)<think>.*?</think>"), "")
+            .replace(THINK_TAG_REGEX, "")
             .trim()
             .removePrefix("```json")
             .removePrefix("```")
@@ -254,6 +522,7 @@ object AiClient {
                 summary = "",
                 replies = emptyList(),
                 usage = usage,
+                remoteQuota = remoteQuota,
                 error = "Invalid JSON response from model"
             )
         }
@@ -278,7 +547,8 @@ object AiClient {
             isClientLead = isLead,
             summary = summary,
             replies = replies.take(3),
-            usage = usage
+            usage = usage,
+            remoteQuota = remoteQuota
         )
     }
 }

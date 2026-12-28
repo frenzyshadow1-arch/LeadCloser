@@ -10,6 +10,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 object LeadStore {
@@ -17,6 +18,9 @@ object LeadStore {
     private const val KEY_LEADS = "leads_json"
     private const val KEY_DEDUPE = "dedupe_json"
     private const val KEY_CHAT = "chat_history_json"
+    private const val KEY_PROFILES = "provider_profiles_json"
+    private const val KEY_MODELS = "synced_models_json"
+    private const val KEY_REMOTE_QUOTA = "remote_quota_json"
 
     private const val KEY_API_BASE_URL = "api_base_url"
     private const val KEY_API_KEY = "api_key"
@@ -25,6 +29,10 @@ object LeadStore {
     private const val KEY_OWN_HANDLES = "own_handles"
     private const val KEY_PRICING_INFO = "pricing_info"
     private const val KEY_PAUSE_LOW_QUOTA = "pause_low_quota"
+    private const val KEY_DETECTED_PROVIDER = "detected_provider"
+    private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
+    private const val KEY_FREE_MODELS_ONLY = "free_models_only"
+    private const val KEY_THINK_MODE = "think_mode"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
     private const val KEY_USED_TOKENS = "quota_used"
@@ -48,8 +56,20 @@ object LeadStore {
     private val _quotaFlow = MutableStateFlow(QuotaStats())
     val quotaFlow: StateFlow<QuotaStats> = _quotaFlow.asStateFlow()
 
+    private val _remoteQuotaFlow = MutableStateFlow<RemoteQuotaSnapshot?>(null)
+    val remoteQuotaFlow: StateFlow<RemoteQuotaSnapshot?> = _remoteQuotaFlow.asStateFlow()
+
     private val _chatFlow = MutableStateFlow<List<ChatMessage>>(emptyList())
     val chatFlow: StateFlow<List<ChatMessage>> = _chatFlow.asStateFlow()
+
+    private val _profilesFlow = MutableStateFlow<List<ProviderProfile>>(emptyList())
+    val profilesFlow: StateFlow<List<ProviderProfile>> = _profilesFlow.asStateFlow()
+
+    private val _modelsFlow = MutableStateFlow<List<ModelInfo>>(emptyList())
+    val modelsFlow: StateFlow<List<ModelInfo>> = _modelsFlow.asStateFlow()
+
+    private val _settingsFlow = MutableStateFlow(AppSettings())
+    val settingsFlow: StateFlow<AppSettings> = _settingsFlow.asStateFlow()
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -59,9 +79,7 @@ object LeadStore {
 
     // --- PendingIntent in-memory cache ---
     fun putPendingIntent(leadId: String, intent: PendingIntent?) {
-        if (intent != null) {
-            pendingIntents[leadId] = intent
-        }
+        if (intent != null) pendingIntents[leadId] = intent
     }
 
     fun getPendingIntent(leadId: String): PendingIntent? = pendingIntents[leadId]
@@ -73,32 +91,267 @@ object LeadStore {
     // --- Settings ---
     fun loadSettings(context: Context): AppSettings {
         val p = prefs(context)
-        return AppSettings(
-            apiBaseUrl = p.getString(KEY_API_BASE_URL, "")?.trim().orEmpty(),
-            apiKey = p.getString(KEY_API_KEY, "")?.trim().orEmpty(),
+        val baseUrl = p.getString(KEY_API_BASE_URL, "")?.trim().orEmpty()
+        val apiKey = p.getString(KEY_API_KEY, "")?.trim().orEmpty()
+        val storedProvider = p.getString(KEY_DETECTED_PROVIDER, "")?.trim().orEmpty()
+        val detected = storedProvider.ifEmpty {
+            if (baseUrl.isNotEmpty() || apiKey.isNotEmpty()) {
+                ProviderDetector.detectCompany(baseUrl, apiKey)
+            } else {
+                ""
+            }
+        }
+        val settings = AppSettings(
+            apiBaseUrl = baseUrl,
+            apiKey = apiKey,
             model = p.getString(KEY_MODEL, AppSettings.DEFAULT_MODEL)?.trim()
                 .takeUnless { it.isNullOrEmpty() } ?: AppSettings.DEFAULT_MODEL,
             demoUrl = p.getString(KEY_DEMO_URL, AppSettings.DEFAULT_DEMO_URL)?.trim()
                 .takeUnless { it.isNullOrEmpty() } ?: AppSettings.DEFAULT_DEMO_URL,
             ownHandles = p.getString(KEY_OWN_HANDLES, "")?.trim().orEmpty(),
             pricingInfo = p.getString(KEY_PRICING_INFO, "")?.trim().orEmpty(),
-            pauseOnLowQuota = p.getBoolean(KEY_PAUSE_LOW_QUOTA, true)
+            pauseOnLowQuota = p.getBoolean(KEY_PAUSE_LOW_QUOTA, true),
+            detectedProvider = detected,
+            activeProfileId = p.getString(KEY_ACTIVE_PROFILE_ID, "")?.trim().orEmpty(),
+            freeModelsOnly = p.getBoolean(KEY_FREE_MODELS_ONLY, false),
+            thinkMode = p.getBoolean(KEY_THINK_MODE, false)
+        )
+        _settingsFlow.value = settings
+        return settings
+    }
+
+    fun saveSettings(context: Context, settings: AppSettings): AppSettings {
+        val provider = settings.detectedProvider.ifBlank {
+            if (settings.apiBaseUrl.isNotBlank() || settings.apiKey.isNotBlank()) {
+                ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey)
+            } else {
+                ""
+            }
+        }
+        val normalized = settings.copy(
+            apiBaseUrl = settings.apiBaseUrl.trim(),
+            apiKey = settings.apiKey.trim(),
+            model = settings.model.trim().ifEmpty { AppSettings.DEFAULT_MODEL },
+            demoUrl = settings.demoUrl.trim().ifEmpty { AppSettings.DEFAULT_DEMO_URL },
+            ownHandles = settings.ownHandles.trim(),
+            pricingInfo = settings.pricingInfo.trim(),
+            detectedProvider = provider
+        )
+        prefs(context).edit()
+            .putString(KEY_API_BASE_URL, normalized.apiBaseUrl)
+            .putString(KEY_API_KEY, normalized.apiKey)
+            .putString(KEY_MODEL, normalized.model)
+            .putString(KEY_DEMO_URL, normalized.demoUrl)
+            .putString(KEY_OWN_HANDLES, normalized.ownHandles)
+            .putString(KEY_PRICING_INFO, normalized.pricingInfo)
+            .putBoolean(KEY_PAUSE_LOW_QUOTA, normalized.pauseOnLowQuota)
+            .putString(KEY_DETECTED_PROVIDER, normalized.detectedProvider)
+            .putString(KEY_ACTIVE_PROFILE_ID, normalized.activeProfileId)
+            .putBoolean(KEY_FREE_MODELS_ONLY, normalized.freeModelsOnly)
+            .putBoolean(KEY_THINK_MODE, normalized.thinkMode)
+            .apply()
+        _settingsFlow.value = normalized
+        return normalized
+    }
+
+    // --- Business Profile Export/Import (strictly NO API keys) ---
+    fun exportBusinessProfileJson(context: Context): String {
+        val s = loadSettings(context)
+        return JSONObject()
+            .put("demoUrl", s.demoUrl)
+            .put("ownHandles", s.ownHandles)
+            .put("pricingInfo", s.pricingInfo)
+            .toString(2)
+    }
+
+    fun importBusinessProfileJson(context: Context, rawJson: String): Result<AppSettings> = runCatching {
+        val obj = JSONObject(rawJson.trim())
+        val current = loadSettings(context)
+        val demoUrl = obj.optString("demoUrl", current.demoUrl).trim()
+            .ifEmpty { AppSettings.DEFAULT_DEMO_URL }
+        val ownHandles = obj.optString("ownHandles", current.ownHandles).trim()
+        val pricingInfo = obj.optString("pricingInfo", current.pricingInfo).trim()
+        saveSettings(
+            context,
+            current.copy(
+                demoUrl = demoUrl,
+                ownHandles = ownHandles,
+                pricingInfo = pricingInfo
+            )
         )
     }
 
-    fun saveSettings(context: Context, settings: AppSettings) {
-        prefs(context).edit()
-            .putString(KEY_API_BASE_URL, settings.apiBaseUrl.trim())
-            .putString(KEY_API_KEY, settings.apiKey.trim())
-            .putString(KEY_MODEL, settings.model.trim().ifEmpty { AppSettings.DEFAULT_MODEL })
-            .putString(KEY_DEMO_URL, settings.demoUrl.trim().ifEmpty { AppSettings.DEFAULT_DEMO_URL })
-            .putString(KEY_OWN_HANDLES, settings.ownHandles.trim())
-            .putString(KEY_PRICING_INFO, settings.pricingInfo.trim())
-            .putBoolean(KEY_PAUSE_LOW_QUOTA, settings.pauseOnLowQuota)
-            .apply()
+    // --- Provider Profiles ---
+    fun refreshProfiles(context: Context): List<ProviderProfile> {
+        val loaded = synchronized(lock) { readProfilesLocked(context) }
+        _profilesFlow.value = loaded
+        return loaded
     }
 
-    // --- Quota Manager ---
+    fun upsertProfile(context: Context, profile: ProviderProfile): ProviderProfile {
+        val saved: ProviderProfile
+        val updated = synchronized(lock) {
+            val current = readProfilesLocked(context).toMutableList()
+            val id = profile.id.ifBlank { UUID.randomUUID().toString() }
+            val detected = profile.detectedCompany.ifBlank {
+                ProviderDetector.detectCompany(profile.baseUrl, profile.apiKey)
+            }
+            saved = profile.copy(
+                id = id,
+                name = profile.name.trim().ifEmpty { detected },
+                baseUrl = profile.baseUrl.trim(),
+                apiKey = profile.apiKey.trim(),
+                detectedCompany = detected
+            )
+            val idx = current.indexOfFirst { it.id == id }
+            if (idx >= 0) current[idx] = saved else current.add(0, saved)
+            writeProfilesLocked(context, current)
+            current
+        }
+        _profilesFlow.value = updated
+        return saved
+    }
+
+    fun deleteProfile(context: Context, profileId: String) {
+        val updated = synchronized(lock) {
+            val current = readProfilesLocked(context).filterNot { it.id == profileId }
+            writeProfilesLocked(context, current)
+            current
+        }
+        _profilesFlow.value = updated
+        val s = loadSettings(context)
+        if (s.activeProfileId == profileId) {
+            saveSettings(context, s.copy(activeProfileId = ""))
+        }
+    }
+
+    private fun readProfilesLocked(context: Context): List<ProviderProfile> {
+        val raw = prefs(context).getString(KEY_PROFILES, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        val list = ArrayList<ProviderProfile>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            list.add(
+                ProviderProfile(
+                    id = obj.optString("id"),
+                    name = obj.optString("name"),
+                    baseUrl = obj.optString("baseUrl"),
+                    apiKey = obj.optString("apiKey"),
+                    detectedCompany = obj.optString("detectedCompany", "Custom")
+                )
+            )
+        }
+        return list
+    }
+
+    private fun writeProfilesLocked(context: Context, profiles: List<ProviderProfile>) {
+        val arr = JSONArray()
+        profiles.forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("baseUrl", p.baseUrl)
+                    .put("apiKey", p.apiKey)
+                    .put("detectedCompany", p.detectedCompany)
+            )
+        }
+        prefs(context).edit().putString(KEY_PROFILES, arr.toString()).apply()
+    }
+
+    // --- Synced Models ---
+    fun refreshModels(context: Context): List<ModelInfo> {
+        val loaded = synchronized(lock) { readModelsLocked(context) }
+        _modelsFlow.value = loaded
+        return loaded
+    }
+
+    fun saveModels(context: Context, models: List<ModelInfo>) {
+        val sorted = models.sortedWith(
+            compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) }
+        )
+        synchronized(lock) {
+            val arr = JSONArray()
+            sorted.forEach { m ->
+                arr.put(
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("owner", m.owner)
+                        .put("isFree", m.isFree)
+                )
+            }
+            prefs(context).edit().putString(KEY_MODELS, arr.toString()).apply()
+        }
+        _modelsFlow.value = sorted
+    }
+
+    private fun readModelsLocked(context: Context): List<ModelInfo> {
+        val raw = prefs(context).getString(KEY_MODELS, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        val list = ArrayList<ModelInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id").trim()
+            if (id.isEmpty()) continue
+            list.add(
+                ModelInfo(
+                    id = id,
+                    owner = obj.optString("owner"),
+                    isFree = obj.optBoolean("isFree", false)
+                )
+            )
+        }
+        return list.sortedWith(
+            compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) }
+        )
+    }
+
+    // --- Remote Auto-Detected Quota ---
+    fun refreshRemoteQuota(context: Context): RemoteQuotaSnapshot? {
+        val loaded = synchronized(lock) { readRemoteQuotaLocked(context) }
+        _remoteQuotaFlow.value = loaded
+        return loaded
+    }
+
+    fun saveRemoteQuota(context: Context, snapshot: RemoteQuotaSnapshot?) {
+        if (snapshot == null || !snapshot.isAutoDetected) return
+        synchronized(lock) {
+            val obj = JSONObject()
+                .put("isAutoDetected", snapshot.isAutoDetected)
+                .put("source", snapshot.source)
+                .put("balanceLabel", snapshot.balanceLabel)
+                .put("updatedAtMs", snapshot.updatedAtMs)
+            snapshot.remainingTokens?.let { obj.put("remainingTokens", it) }
+            snapshot.limitTokens?.let { obj.put("limitTokens", it) }
+            snapshot.remainingRequests?.let { obj.put("remainingRequests", it) }
+            prefs(context).edit().putString(KEY_REMOTE_QUOTA, obj.toString()).apply()
+        }
+        _remoteQuotaFlow.value = snapshot
+    }
+
+    fun clearRemoteQuota(context: Context) {
+        synchronized(lock) {
+            prefs(context).edit().remove(KEY_REMOTE_QUOTA).apply()
+        }
+        _remoteQuotaFlow.value = null
+    }
+
+    private fun readRemoteQuotaLocked(context: Context): RemoteQuotaSnapshot? {
+        val raw = prefs(context).getString(KEY_REMOTE_QUOTA, null) ?: return null
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        if (!obj.optBoolean("isAutoDetected", false)) return null
+        return RemoteQuotaSnapshot(
+            isAutoDetected = true,
+            source = obj.optString("source"),
+            remainingTokens = if (obj.has("remainingTokens")) obj.optLong("remainingTokens") else null,
+            limitTokens = if (obj.has("limitTokens")) obj.optLong("limitTokens") else null,
+            remainingRequests = if (obj.has("remainingRequests")) obj.optLong("remainingRequests") else null,
+            balanceLabel = obj.optString("balanceLabel"),
+            updatedAtMs = obj.optLong("updatedAtMs", 0L)
+        )
+    }
+
+    // --- Local Quota Manager ---
     fun refreshQuota(context: Context): QuotaStats {
         val stats = synchronized(lock) { readQuotaLocked(context) }
         _quotaFlow.value = stats
@@ -196,11 +449,6 @@ object LeadStore {
         }
     }
 
-    /**
-     * Inserts a new lead or updates the existing lead matching (platform + sender).
-     * Appends the message to messageHistory (last 6), updates timestamp, moves to top,
-     * and returns the saved LeadItem (so callers can bind PendingIntent to its id).
-     */
     fun upsertLead(context: Context, incoming: LeadItem): LeadItem {
         val savedResult: LeadItem
         val updated = synchronized(lock) {
@@ -395,12 +643,19 @@ object LeadStore {
         val list = ArrayList<ChatMessage>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
+            val actionsArr = obj.optJSONArray("appliedActions") ?: JSONArray()
+            val actions = ArrayList<String>(actionsArr.length())
+            for (j in 0 until actionsArr.length()) {
+                val a = actionsArr.optString(j).trim()
+                if (a.isNotEmpty()) actions.add(a)
+            }
             list.add(
                 ChatMessage(
                     id = obj.optString("id"),
                     role = obj.optString("role", "user"),
                     content = obj.optString("content"),
                     totalTokens = obj.optInt("totalTokens", 0),
+                    appliedActions = actions,
                     timestampMs = obj.optLong("timestampMs", 0L)
                 )
             )
@@ -411,11 +666,14 @@ object LeadStore {
     private fun writeChatLocked(context: Context, messages: List<ChatMessage>) {
         val arr = JSONArray()
         for (msg in messages) {
+            val actionsArr = JSONArray()
+            msg.appliedActions.forEach { actionsArr.put(it) }
             val obj = JSONObject()
                 .put("id", msg.id)
                 .put("role", msg.role)
                 .put("content", msg.content)
                 .put("totalTokens", msg.totalTokens)
+                .put("appliedActions", actionsArr)
                 .put("timestampMs", msg.timestampMs)
             arr.put(obj)
         }
