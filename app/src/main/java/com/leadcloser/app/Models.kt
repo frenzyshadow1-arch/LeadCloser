@@ -78,16 +78,36 @@ data class AppSettings(
     val freeModelsOnly: Boolean = false,
     val thinkMode: Boolean = false,
     val replyDelaySeconds: Int = 0,
-    val autoQueueDelayedReply: Boolean = false
+    val autoQueueDelayedReply: Boolean = false,
+    val imageProvider: String = IMAGE_PROVIDER_HF,
+    val hfToken: String = "",
+    val cloudflareAccountId: String = "",
+    val cloudflareApiToken: String = "",
+    val customImageModel: String = ""
 ) {
     fun parsedOwnHandles(): List<String> =
         ownHandles.split(",", "\n")
             .map { it.trim().removePrefix("@").trim() }
             .filter { it.isNotEmpty() }
 
+    fun hasDedicatedImageProviderConfigured(): Boolean = when (imageProvider) {
+        IMAGE_PROVIDER_HF -> hfToken.isNotBlank()
+        IMAGE_PROVIDER_CLOUDFLARE -> cloudflareAccountId.isNotBlank() && cloudflareApiToken.isNotBlank()
+        IMAGE_PROVIDER_OPENAI -> apiBaseUrl.isNotBlank()
+        else -> hfToken.isNotBlank() || (cloudflareAccountId.isNotBlank() && cloudflareApiToken.isNotBlank())
+    }
+
     companion object {
         const val DEFAULT_MODEL = "qwen/qwen4-35b-a3b-uncensored"
         const val DEFAULT_DEMO_URL = "https://meeras-boutique-demo.netlify.app/"
+        const val IMAGE_PROVIDER_HF = "hf"
+        const val IMAGE_PROVIDER_CLOUDFLARE = "cloudflare"
+        const val IMAGE_PROVIDER_OPENAI = "openai"
+        val IMAGE_PROVIDERS = listOf(
+            IMAGE_PROVIDER_HF to "Hugging Face",
+            IMAGE_PROVIDER_CLOUDFLARE to "Cloudflare AI",
+            IMAGE_PROVIDER_OPENAI to "OpenAI-Compatible"
+        )
         val REPLY_DELAY_OPTIONS = listOf(0, 15, 30, 60, 120)
 
         fun formatDelayLabel(seconds: Int): String = when (seconds) {

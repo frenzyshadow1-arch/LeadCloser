@@ -522,6 +522,8 @@ fun LeadCloserApp() {
 
                 AppTab.LIBRARY -> LibraryScreen(
                     assets = mediaAssets,
+                    settings = settings,
+                    onOpenSettings = { selectedTab = AppTab.SETTINGS.ordinal },
                     onNotify = ::showMessage
                 )
 
@@ -1517,6 +1519,8 @@ private fun ChatBubble(
 @Composable
 private fun LibraryScreen(
     assets: List<MediaAsset>,
+    settings: AppSettings,
+    onOpenSettings: () -> Unit,
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -1560,6 +1564,38 @@ private fun LibraryScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (!settings.hasDedicatedImageProviderConfigured()) {
+            item {
+                Surface(
+                    onClick = onOpenSettings,
+                    color = BronzeSoft,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Bronze),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            tint = Bronze,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Add a free Hugging Face token in Settings for HD, watermark-free FLUX photos.",
+                            fontSize = 12.sp,
+                            color = InkDark,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         // Top Card: Free AI Photo Generator
         item {
             Card(
@@ -1974,9 +2010,16 @@ private fun SettingsScreen(
     var pauseOnLowQuota by remember(settings.pauseOnLowQuota) { mutableStateOf(settings.pauseOnLowQuota) }
     var replyDelaySeconds by remember(settings.replyDelaySeconds) { mutableIntStateOf(settings.replyDelaySeconds) }
     var autoQueueDelayedReply by remember(settings.autoQueueDelayedReply) { mutableStateOf(settings.autoQueueDelayedReply) }
+    var imageProvider by remember(settings.imageProvider) { mutableStateOf(settings.imageProvider) }
+    var hfToken by remember(settings.hfToken) { mutableStateOf(settings.hfToken) }
+    var cloudflareAccountId by remember(settings.cloudflareAccountId) { mutableStateOf(settings.cloudflareAccountId) }
+    var cloudflareApiToken by remember(settings.cloudflareApiToken) { mutableStateOf(settings.cloudflareApiToken) }
+    var customImageModel by remember(settings.customImageModel) { mutableStateOf(settings.customImageModel) }
     var totalQuotaInput by remember(quota.totalQuota) { mutableStateOf(quota.totalQuota.toString()) }
 
     var showKey by remember { mutableStateOf(false) }
+    var showHfToken by remember { mutableStateOf(false) }
+    var showCfToken by remember { mutableStateOf(false) }
     var isSyncing by remember { mutableStateOf(false) }
     var isRefreshingQuota by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
@@ -2006,7 +2049,12 @@ private fun SettingsScreen(
             freeModelsOnly = freeOnly,
             detectedProvider = detected,
             replyDelaySeconds = replyDelaySeconds,
-            autoQueueDelayedReply = autoQueueDelayedReply
+            autoQueueDelayedReply = autoQueueDelayedReply,
+            imageProvider = imageProvider,
+            hfToken = hfToken.trim(),
+            cloudflareAccountId = cloudflareAccountId.trim(),
+            cloudflareApiToken = cloudflareApiToken.trim(),
+            customImageModel = customImageModel.trim()
         )
     }
 
@@ -2350,6 +2398,141 @@ private fun SettingsScreen(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Multi-Provider Free Image Generator Card
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        border = BorderStroke(1.dp, BronzeDividerColor)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Image Generator Provider",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    color = ForestGreen
+                                )
+                                Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(999.dp)) {
+                                    Text(
+                                        text = "FLUX HD",
+                                        color = SuccessGreen,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AppSettings.IMAGE_PROVIDERS.forEach { (id, label) ->
+                                    FilterChip(
+                                        selected = imageProvider == id,
+                                        onClick = {
+                                            imageProvider = id
+                                            onSaveSettings(buildCurrentSettings().copy(imageProvider = id))
+                                        },
+                                        label = { Text(label, fontSize = 12.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ForestGreen,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
+                            }
+
+                            when (imageProvider) {
+                                AppSettings.IMAGE_PROVIDER_HF -> {
+                                    Text(
+                                        text = "Recommended free FLUX.1-schnell via Hugging Face Inference Router (watermark-free).",
+                                        fontSize = 12.sp,
+                                        color = InkMuted
+                                    )
+                                    OutlinedTextField(
+                                        value = hfToken,
+                                        onValueChange = { hfToken = it },
+                                        label = { Text("Hugging Face Token") },
+                                        placeholder = { Text("Entered at runtime (stored locally)") },
+                                        singleLine = true,
+                                        visualTransformation = if (showHfToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            TextButton(onClick = { showHfToken = !showHfToken }) {
+                                                Text(if (showHfToken) "Hide" else "Show", fontSize = 12.sp)
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+
+                                AppSettings.IMAGE_PROVIDER_CLOUDFLARE -> {
+                                    Text(
+                                        text = "Free daily FLUX.1-schnell via Cloudflare Workers AI.",
+                                        fontSize = 12.sp,
+                                        color = InkMuted
+                                    )
+                                    OutlinedTextField(
+                                        value = cloudflareAccountId,
+                                        onValueChange = { cloudflareAccountId = it },
+                                        label = { Text("Cloudflare Account ID") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = cloudflareApiToken,
+                                        onValueChange = { cloudflareApiToken = it },
+                                        label = { Text("Cloudflare API Token") },
+                                        singleLine = true,
+                                        visualTransformation = if (showCfToken) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            TextButton(onClick = { showCfToken = !showCfToken }) {
+                                                Text(if (showCfToken) "Hide" else "Show", fontSize = 12.sp)
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+
+                                else -> {
+                                    Text(
+                                        text = "Reuses your API Base URL & Key above to call POST <baseUrl>/images/generations.",
+                                        fontSize = 12.sp,
+                                        color = InkMuted
+                                    )
+                                    OutlinedTextField(
+                                        value = customImageModel,
+                                        onValueChange = { customImageModel = it },
+                                        label = { Text("Image Model Name (optional)") },
+                                        placeholder = { Text("e.g. flux-1-schnell or dall-e-3") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            Button(
+                                onClick = {
+                                    onSaveSettings(buildCurrentSettings())
+                                    onNotify("Image generator settings saved")
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                            ) {
+                                Text("Save Image Provider Settings")
                             }
                         }
                     }

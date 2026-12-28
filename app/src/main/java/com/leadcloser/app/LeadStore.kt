@@ -37,6 +37,11 @@ object LeadStore {
     private const val KEY_THINK_MODE = "think_mode"
     private const val KEY_REPLY_DELAY_SECONDS = "reply_delay_seconds"
     private const val KEY_AUTO_QUEUE_REPLY = "auto_queue_delayed_reply"
+    private const val KEY_IMAGE_PROVIDER = "image_provider"
+    private const val KEY_HF_TOKEN = "hf_token"
+    private const val KEY_CF_ACCOUNT_ID = "cf_account_id"
+    private const val KEY_CF_API_TOKEN = "cf_api_token"
+    private const val KEY_CUSTOM_IMAGE_MODEL = "custom_image_model"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
     private const val KEY_USED_TOKENS = "quota_used"
@@ -123,7 +128,13 @@ object LeadStore {
             freeModelsOnly = p.getBoolean(KEY_FREE_MODELS_ONLY, false),
             thinkMode = p.getBoolean(KEY_THINK_MODE, false),
             replyDelaySeconds = p.getInt(KEY_REPLY_DELAY_SECONDS, 0),
-            autoQueueDelayedReply = p.getBoolean(KEY_AUTO_QUEUE_REPLY, false)
+            autoQueueDelayedReply = p.getBoolean(KEY_AUTO_QUEUE_REPLY, false),
+            imageProvider = p.getString(KEY_IMAGE_PROVIDER, AppSettings.IMAGE_PROVIDER_HF)?.trim()
+                .takeUnless { it.isNullOrEmpty() } ?: AppSettings.IMAGE_PROVIDER_HF,
+            hfToken = p.getString(KEY_HF_TOKEN, "")?.trim().orEmpty(),
+            cloudflareAccountId = p.getString(KEY_CF_ACCOUNT_ID, "")?.trim().orEmpty(),
+            cloudflareApiToken = p.getString(KEY_CF_API_TOKEN, "")?.trim().orEmpty(),
+            customImageModel = p.getString(KEY_CUSTOM_IMAGE_MODEL, "")?.trim().orEmpty()
         )
         _settingsFlow.value = settings
         return settings
@@ -145,7 +156,12 @@ object LeadStore {
             ownHandles = settings.ownHandles.trim(),
             pricingInfo = settings.pricingInfo.trim(),
             detectedProvider = provider,
-            replyDelaySeconds = settings.replyDelaySeconds.coerceIn(0, 120)
+            replyDelaySeconds = settings.replyDelaySeconds.coerceIn(0, 120),
+            imageProvider = settings.imageProvider.trim().ifEmpty { AppSettings.IMAGE_PROVIDER_HF },
+            hfToken = settings.hfToken.trim(),
+            cloudflareAccountId = settings.cloudflareAccountId.trim(),
+            cloudflareApiToken = settings.cloudflareApiToken.trim(),
+            customImageModel = settings.customImageModel.trim()
         )
         prefs(context).edit()
             .putString(KEY_API_BASE_URL, normalized.apiBaseUrl)
@@ -161,6 +177,11 @@ object LeadStore {
             .putBoolean(KEY_THINK_MODE, normalized.thinkMode)
             .putInt(KEY_REPLY_DELAY_SECONDS, normalized.replyDelaySeconds)
             .putBoolean(KEY_AUTO_QUEUE_REPLY, normalized.autoQueueDelayedReply)
+            .putString(KEY_IMAGE_PROVIDER, normalized.imageProvider)
+            .putString(KEY_HF_TOKEN, normalized.hfToken)
+            .putString(KEY_CF_ACCOUNT_ID, normalized.cloudflareAccountId)
+            .putString(KEY_CF_API_TOKEN, normalized.cloudflareApiToken)
+            .putString(KEY_CUSTOM_IMAGE_MODEL, normalized.customImageModel)
             .apply()
         _settingsFlow.value = normalized
         return normalized
