@@ -1,12 +1,14 @@
 package com.leadcloser.app
 
+import android.app.PendingIntent
 import android.content.Context
 import java.util.UUID
 
 sealed class PipelineOutcome {
-    data class LeadSaved(val lead: LeadItem) : PipelineOutcome()
+    data class LeadSaved(val lead: LeadItem, val tokensUsed: Int) : PipelineOutcome()
     data class NotALead(val reason: String) : PipelineOutcome()
     data class SkippedDuplicate(val reason: String) : PipelineOutcome()
+    data class PausedLowQuota(val reason: String) : PipelineOutcome()
     data class Error(val message: String) : PipelineOutcome()
 }
 
@@ -17,9 +19,11 @@ object LeadPipeline {
         packageName: String,
         sender: String,
         text: String,
-        bypassDedupe: Boolean = false
+        contentIntent: PendingIntent? = null,
+        bypassDedupe: Boolean = false,
+        bypassQuotaPause: Boolean = false
     ): PipelineOutcome {
-        val cleanSender = sender.trim().ifEmpty { "Unknown" }
+        val cleanSender = sender.trim().ifEmpty { "Client" }
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
             return PipelineOutcome.NotALead("Empty message")
@@ -29,14 +33,27 @@ object LeadPipeline {
             return PipelineOutcome.SkippedDuplicate("Duplicate within 60 seconds")
         }
 
-        val platform = SupportedPlatforms.labelFor(packageName)
         val settings = LeadStore.loadSettings(context)
+        val quota = LeadStore.refreshQuota(context)
+        if (!bypassQuotaPause && settings.pauseOnLowQuota && quota.isLowQuota) {
+            return PipelineOutcome.PausedLowQuota("Auto-AI paused because quota is below 5%")
+        }
+
+        val platform = SupportedPlatforms.labelFor(packageName)
+        val existingLead = LeadStore.findLeadBySender(context, platform, cleanSender)
+        val recentHistory = existingLead?.messageHistory.orEmpty().takeLast(6)
+
         val result = AiClient.classifyAndDraft(
             settings = settings,
             platform = platform,
             sender = cleanSender,
-            message = cleanText
+            message = cleanText,
+            recentHistory = recentHistory
         )
+
+        if (result.usage.totalTokens > 0) {
+            LeadStore.recordTokenUsage(context, result.usage.totalTokens)
+        }
 
         if (result.error != null) {
             return PipelineOutcome.Error(result.error)
@@ -46,26 +63,29 @@ object LeadPipeline {
             return PipelineOutcome.NotALead(result.summary.ifBlank { "Not classified as a client lead" })
         }
 
-        val lead = LeadItem(
-            id = UUID.randomUUID().toString(),
+        val incomingLead = LeadItem(
+            id = existingLead?.id ?: UUID.randomUUID().toString(),
             packageName = packageName,
             platform = platform,
             sender = cleanSender,
             message = cleanText,
+            messageHistory = (recentHistory + cleanText).takeLast(6),
             summary = result.summary.ifBlank { "Client inquiry detected" },
             replies = result.replies,
-            status = LeadStatus.NEW,
+            status = existingLead?.status ?: LeadStatus.NEW,
             timestampMs = System.currentTimeMillis()
         )
 
-        LeadStore.addLead(context, lead)
+        val saved = LeadStore.upsertLead(context, incomingLead)
+        LeadStore.putPendingIntent(saved.id, contentIntent)
+
         NotificationHelper.showLeadAlert(
             context = context,
             sender = cleanSender,
-            summary = lead.summary,
+            summary = saved.summary,
             platform = platform
         )
 
-        return PipelineOutcome.LeadSaved(lead)
+        return PipelineOutcome.LeadSaved(saved, result.usage.totalTokens)
     }
 }
