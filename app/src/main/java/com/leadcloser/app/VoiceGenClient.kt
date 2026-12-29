@@ -257,69 +257,100 @@ object VoiceGenClient {
             }
         }
 
-        val cloudBase = settings.ttsBaseUrl.ifBlank { settings.apiBaseUrl }
-            .trim().trimEnd('/')
-            .removeSuffix("/chat/completions")
-            .removeSuffix("/models")
-            .removeSuffix("/audio/speech")
-            .trimEnd('/')
-        val cloudKey = settings.ttsApiKey.ifBlank { settings.apiKey }.trim()
+        val candidates = mutableListOf<Pair<String, String>>()
+        val seen = mutableSetOf<String>()
+        fun addCandidate(baseUrl: String, apiKey: String) {
+            val cleanBase = baseUrl.trim().trimEnd('/')
+                .removeSuffix("/chat/completions")
+                .removeSuffix("/models")
+                .removeSuffix("/audio/speech")
+                .trimEnd('/')
+            val cleanKey = apiKey.trim()
+            if (cleanBase.isNotEmpty() && cleanKey.isNotEmpty() && seen.add("$cleanBase|$cleanKey")) {
+                candidates.add(cleanBase to cleanKey)
+            }
+        }
 
-        if (cloudBase.isEmpty() || cloudKey.isEmpty()) {
+        addCandidate(settings.ttsBaseUrl.ifBlank { settings.apiBaseUrl }, settings.ttsApiKey.ifBlank { settings.apiKey })
+        LeadStore.refreshProfiles(context).forEach { p ->
+            addCandidate(p.baseUrl, p.apiKey)
+        }
+
+        if (candidates.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("Cloud TTS URL/Key not configured"))
         }
 
-        runCatching {
-            val payload = JSONObject().apply {
-                put("model", settings.ttsModel.ifBlank { "tts-1" })
-                put("voice", settings.ttsVoice.ifBlank { "alloy" })
-                put("input", cleanText)
-                put("response_format", "mp3")
-            }
-            var connection: HttpURLConnection? = null
-            val bytes = try {
-                connection = (URL("$cloudBase/audio/speech").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 12_000
-                    readTimeout = 35_000
-                    doOutput = true
-                    setRequestProperty("User-Agent", USER_AGENT)
-                    setRequestProperty("Authorization", "Bearer $cloudKey")
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Accept", "audio/mpeg")
-                }
-                OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-                    writer.write(payload.toString())
-                    writer.flush()
-                }
-                val code = connection.responseCode
-                if (code !in 200..299) {
-                    throw IllegalStateException("Cloud TTS HTTP $code")
-                }
-                val cType = connection.contentType.orEmpty().lowercase(Locale.US)
-                if (cType.contains("json")) {
-                    throw IllegalStateException("Provider does not support audio output")
-                }
-                connection.inputStream.use { it.readBytes() }
-            } finally {
-                connection?.disconnect()
-            }
-
-            if (bytes.size < 256) {
-                throw IllegalStateException("Empty audio response")
-            }
-            val outFile = if (cacheKey.isNotBlank()) {
-                val cDir = File(context.cacheDir, VOICE_DIR_NAME).apply { if (!exists()) mkdirs() }
-                File(cDir, "msg_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp3")
+        var lastError = "Cloud TTS failed"
+        for ((cloudBase, cloudKey) in candidates) {
+            val isGroq = cloudBase.contains("groq.com", ignoreCase = true)
+            val modelName = if (isGroq && (settings.ttsModel.isBlank() || settings.ttsModel == "tts-1")) {
+                "playai-tts"
             } else {
-                File(voiceDir(context), "voice_${UUID.randomUUID().toString().take(8)}.mp3")
+                settings.ttsModel.ifBlank { "tts-1" }
             }
-            FileOutputStream(outFile).use {
-                it.write(bytes)
-                it.flush()
+            val voiceName = if (isGroq && (settings.ttsVoice.isBlank() || settings.ttsVoice == "alloy")) {
+                "Fritz-PlayAI"
+            } else {
+                settings.ttsVoice.ifBlank { "alloy" }
             }
-            VoiceResult(filePath = outFile.absolutePath, source = "Cloud Hindi Voice")
+            val fmt = if (isGroq) "wav" else "mp3"
+
+            val attempt = runCatching {
+                val payload = JSONObject().apply {
+                    put("model", modelName)
+                    put("voice", voiceName)
+                    put("input", cleanText)
+                    put("response_format", fmt)
+                }
+                var connection: HttpURLConnection? = null
+                val bytes = try {
+                    connection = (URL("$cloudBase/audio/speech").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 12_000
+                        readTimeout = 35_000
+                        doOutput = true
+                        setRequestProperty("User-Agent", USER_AGENT)
+                        setRequestProperty("Authorization", "Bearer $cloudKey")
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Accept", if (isGroq) "audio/wav" else "audio/mpeg")
+                    }
+                    OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(payload.toString())
+                        writer.flush()
+                    }
+                    val code = connection.responseCode
+                    if (code !in 200..299) {
+                        throw IllegalStateException("HTTP $code")
+                    }
+                    val cType = connection.contentType.orEmpty().lowercase(Locale.US)
+                    if (cType.contains("json")) {
+                        throw IllegalStateException("Provider does not support audio output")
+                    }
+                    connection.inputStream.use { it.readBytes() }
+                } finally {
+                    connection?.disconnect()
+                }
+
+                if (bytes.size < 256) {
+                    throw IllegalStateException("Empty audio response")
+                }
+                val ext = if (isGroq) "wav" else "mp3"
+                val outFile = if (cacheKey.isNotBlank()) {
+                    val cDir = File(context.cacheDir, VOICE_DIR_NAME).apply { if (!exists()) mkdirs() }
+                    File(cDir, "msg_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.$ext")
+                } else {
+                    File(voiceDir(context), "voice_${UUID.randomUUID().toString().take(8)}.$ext")
+                }
+                FileOutputStream(outFile).use {
+                    it.write(bytes)
+                    it.flush()
+                }
+                VoiceResult(filePath = outFile.absolutePath, source = if (isGroq) "Groq Cloud Voice" else "Cloud Hindi Voice")
+            }
+            if (attempt.isSuccess) return@withContext attempt
+            lastError = attempt.exceptionOrNull()?.message ?: lastError
         }
+        Result.failure(IllegalStateException(lastError))
     }
 
     fun togglePlay(filePath: String, onError: (String) -> Unit = {}) {

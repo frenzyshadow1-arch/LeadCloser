@@ -367,7 +367,7 @@ object AiClient {
             searchSources = searchSources
         )
 
-        val recent = conversation.takeLast(if (needsBusinessContext || heavyTask) 12 else 8)
+        val recent = conversation.takeLast(if (needsBusinessContext || heavyTask) 6 else 4)
         val messagesArray = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
             recent.forEachIndexed { idx, msg ->
@@ -444,7 +444,7 @@ object AiClient {
         var usedModel = ""
         var usedProvider = ""
         var attempts = 0
-        val maxAttempts = candidates.size.coerceAtMost(2)
+        val maxAttempts = candidates.size.coerceAtMost(5)
 
         for (candidate in candidates) {
             if (attempts >= maxAttempts) break
@@ -497,13 +497,13 @@ object AiClient {
             }
 
             lastResponse = response
-            val retryable = response.httpCode == 429 ||
+            val retryable = response.httpCode in listOf(400, 402, 403, 404, 429) ||
                 response.httpCode in 500..599 ||
                 response.isTimeout
             if (!retryable || attempts >= maxAttempts) {
                 break
             }
-            delay(500L)
+            delay(if (response.httpCode == 429) 900L else 350L)
         }
 
         AiChatResult(

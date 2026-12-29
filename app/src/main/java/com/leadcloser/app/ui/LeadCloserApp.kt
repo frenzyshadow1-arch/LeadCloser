@@ -2168,7 +2168,25 @@ private fun SettingsScreen(
                     }
 
                     val currentKey = buildCurrentSettings(detectedLabel).activeProfileKey()
-                    val activeKeyModels = syncedModels.filter { it.profileKey == currentKey || it.profileKey.isBlank() }
+                    val activeRootUrl = apiBaseUrl.trim().trimEnd('/').lowercase(Locale.US)
+                    val activeKeyModels = syncedModels
+                        .filter {
+                            it.profileKey.isBlank() ||
+                                it.profileKey == currentKey ||
+                                (activeRootUrl.isNotEmpty() && it.profileKey.trimEnd('/').equals(activeRootUrl, ignoreCase = true))
+                        }
+                        .sortedWith(
+                            compareBy<ModelInfo> {
+                                when {
+                                    it.accessStatus == ModelAccessStatus.WORKING && it.isFree -> 0
+                                    it.accessStatus == ModelAccessStatus.WORKING -> 1
+                                    it.accessStatus == ModelAccessStatus.UNKNOWN && it.isFree -> 2
+                                    it.accessStatus == ModelAccessStatus.UNKNOWN -> 3
+                                    it.accessStatus == ModelAccessStatus.RATE_LIMITED -> 4
+                                    else -> 5
+                                }
+                            }.thenBy { it.id }
+                        )
                     if (activeKeyModels.isNotEmpty()) {
                         val workingTotal = activeKeyModels.count { it.accessStatus == ModelAccessStatus.WORKING }
                         val visibleModels = if (freeOnly) {

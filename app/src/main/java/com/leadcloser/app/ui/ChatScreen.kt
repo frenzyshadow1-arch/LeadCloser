@@ -317,12 +317,24 @@ internal fun ChatScreen(
 
     val activeProfileKey = settings.activeProfileKey()
     val sortedModels = remember(syncedModels, activeProfileKey) {
+        val activeRoot = settings.apiBaseUrl.trim().trimEnd('/').lowercase()
         syncedModels
-            .filter { it.profileKey == activeProfileKey || it.profileKey.isBlank() }
+            .filter {
+                it.profileKey.isBlank() ||
+                    it.profileKey == activeProfileKey ||
+                    (activeRoot.isNotEmpty() && it.profileKey.trimEnd('/').equals(activeRoot, ignoreCase = true))
+            }
             .sortedWith(
-                compareByDescending<ModelInfo> { it.accessStatus == ModelAccessStatus.WORKING }
-                    .thenByDescending { it.isFree }
-                    .thenBy { it.id }
+                compareBy<ModelInfo> {
+                    when {
+                        it.accessStatus == ModelAccessStatus.WORKING && it.isFree -> 0
+                        it.accessStatus == ModelAccessStatus.WORKING -> 1
+                        it.accessStatus == ModelAccessStatus.UNKNOWN && it.isFree -> 2
+                        it.accessStatus == ModelAccessStatus.UNKNOWN -> 3
+                        it.accessStatus == ModelAccessStatus.RATE_LIMITED -> 4
+                        else -> 5
+                    }
+                }.thenBy { it.id }
             )
     }
 
