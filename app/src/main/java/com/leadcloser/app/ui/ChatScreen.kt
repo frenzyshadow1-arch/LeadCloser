@@ -168,11 +168,14 @@ internal fun ChatScreen(
     val stageText by ChatRepository.stageTextFlow.collectAsState()
     val elapsedSeconds by ChatRepository.elapsedSecondsFlow.collectAsState()
     val banner by ChatRepository.bannerFlow.collectAsState()
+    val sessions by LeadStore.sessionsFlow.collectAsState()
+    val activeSessionId by LeadStore.activeSessionIdFlow.collectAsState()
     val speakingMessageId by VoiceGenClient.speakingMessageIdFlow.collectAsState()
     val playingAudioPath by VoiceGenClient.playingPathFlow.collectAsState()
 
     var showModelMenu by remember { mutableStateOf(false) }
     var showModeMenu by remember { mutableStateOf(false) }
+    var showSessionsDialog by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var researchEnabled by remember { mutableStateOf(false) }
     var showErrorDetails by remember { mutableStateOf<String?>(null) }
@@ -231,6 +234,8 @@ internal fun ChatScreen(
             }
         )
     }
+
+    LaunchedEffect(Unit) { LeadStore.refreshSessions(context) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -461,6 +466,87 @@ internal fun ChatScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showErrorDetails = null }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showSessionsDialog) {
+        AlertDialog(
+            onDismissRequest = { showSessionsDialog = false },
+            containerColor = CardSurface,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Chats (${sessions.size})", fontWeight = FontWeight.Bold, color = ForestGreen, fontSize = 16.sp)
+                    Button(
+                        onClick = {
+                            if (isGenerating) ChatRepository.stopGeneration(context)
+                            LeadStore.createNewChatSession(context)
+                            showSessionsDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) { Text("+ New Chat", fontSize = 11.sp) }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (sessions.isEmpty()) {
+                        Text("No saved chats yet.", fontSize = 12.sp, color = InkMuted)
+                    } else {
+                        sessions.forEach { session ->
+                            val isActive = session.id == activeSessionId
+                            Surface(
+                                onClick = {
+                                    if (isGenerating) ChatRepository.stopGeneration(context)
+                                    LeadStore.switchChatSession(context, session.id)
+                                    showSessionsDialog = false
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isActive) ForestGreenSoft else WarmIvory,
+                                border = BorderStroke(1.dp, if (isActive) ForestGreen else HairlineBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = session.title.ifBlank { "New Chat" },
+                                            fontSize = 13.sp,
+                                            fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                            color = InkDark,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${session.messageCount} msgs",
+                                            fontSize = 10.sp,
+                                            color = InkMuted
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { LeadStore.deleteChatSession(context, session.id) },
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete chat", tint = InkMuted, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSessionsDialog = false }) { Text("Close") }
             }
         )
     }
@@ -710,14 +796,14 @@ internal fun ChatScreen(
                         }
                         Surface(
                             onClick = {
-                                if (isGenerating) ChatRepository.stopGeneration(context)
-                                onClear()
+                                LeadStore.refreshSessions(context)
+                                showSessionsDialog = true
                             },
                             color = ForestGreenSoft,
                             shape = RoundedCornerShape(999.dp)
                         ) {
                             Text(
-                                text = "Fresh Chat",
+                                text = "Chats (${sessions.size.coerceAtLeast(1)})",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = ForestGreen,

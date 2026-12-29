@@ -19,6 +19,9 @@ object LeadStore {
     private const val KEY_LEADS = "leads_json"
     private const val KEY_DEDUPE = "dedupe_json"
     private const val KEY_CHAT = "chat_history_json"
+    private const val KEY_CHAT_SESSIONS = "chat_sessions_meta_json"
+    private const val KEY_ACTIVE_SESSION = "active_chat_session_id"
+    private const val KEY_SESSION_PREFIX = "chat_session_msgs_"
     private const val KEY_PROFILES = "provider_profiles_json"
     private const val KEY_MODELS = "synced_models_json"
     private const val KEY_REMOTE_QUOTA = "remote_quota_json"
@@ -89,6 +92,10 @@ object LeadStore {
     val profileQuotasFlow: StateFlow<Map<String, ProfileQuotaStats>> = _profileQuotasFlow.asStateFlow()
 
     private val _chatFlow = MutableStateFlow<List<ChatMessage>>(emptyList())
+    private val _sessionsFlow = MutableStateFlow<List<ChatSession>>(emptyList())
+    val sessionsFlow: StateFlow<List<ChatSession>> = _sessionsFlow.asStateFlow()
+    private val _activeSessionIdFlow = MutableStateFlow("default")
+    val activeSessionIdFlow: StateFlow<String> = _activeSessionIdFlow.asStateFlow()
     val chatFlow: StateFlow<List<ChatMessage>> = _chatFlow.asStateFlow()
 
     private val _profilesFlow = MutableStateFlow<List<ProviderProfile>>(emptyList())
@@ -1213,5 +1220,127 @@ object LeadStore {
             imported += arr.length()
         }
         "Imported backup ($imported items)"
+    }
+
+    fun refreshSessions(context: Context): List<ChatSession> {
+        val loaded = synchronized(lock) {
+            val sp = prefs(context)
+            val activeId = sp.getString(KEY_ACTIVE_SESSION, "default") ?: "default"
+            _activeSessionIdFlow.value = activeId
+            val raw = sp.getString(KEY_CHAT_SESSIONS, "[]") ?: "[]"
+            val list = runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    ChatSession(
+                        id = o.optString("id", "default"),
+                        title = o.optString("title", "New Chat"),
+                        updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis()),
+                        messageCount = o.optInt("messageCount", 0)
+                    )
+                }
+            }.getOrDefault(emptyList()).toMutableList()
+            if (list.isEmpty()) {
+                val currentMsgs = readChatLocked(context)
+                val firstTitle = currentMsgs.firstOrNull { it.role == "user" }?.content?.take(32)?.ifBlank { "Chat 1" } ?: "Chat 1"
+                list.add(ChatSession(id = "default", title = firstTitle, messageCount = currentMsgs.size))
+                writeSessionsLocked(context, list)
+            }
+            list.sortedByDescending { it.updatedAtMs }
+        }
+        _sessionsFlow.value = loaded
+        return loaded
+    }
+
+    private fun writeSessionsLocked(context: Context, sessions: List<ChatSession>) {
+        val arr = JSONArray()
+        sessions.forEach { s ->
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("title", s.title)
+                    .put("updatedAtMs", s.updatedAtMs)
+                    .put("messageCount", s.messageCount)
+            )
+        }
+        prefs(context).edit().putString(KEY_CHAT_SESSIONS, arr.toString()).apply()
+    }
+
+    private fun saveCurrentMessagesToSessionLocked(context: Context) {
+        val sp = prefs(context)
+        val activeId = sp.getString(KEY_ACTIVE_SESSION, "default") ?: "default"
+        val currentJson = sp.getString(KEY_CHAT, "[]") ?: "[]"
+        sp.edit().putString("$KEY_SESSION_PREFIX$activeId", currentJson).apply()
+        val msgs = readChatLocked(context)
+        val firstUser = msgs.firstOrNull { it.role == "user" }?.content?.trim()?.take(32)
+        val sessions = refreshSessions(context).toMutableList()
+        val idx = sessions.indexOfFirst { it.id == activeId }
+        val updated = ChatSession(
+            id = activeId,
+            title = if (!firstUser.isNullOrBlank()) firstUser else sessions.getOrNull(idx)?.title ?: "New Chat",
+            updatedAtMs = System.currentTimeMillis(),
+            messageCount = msgs.size
+        )
+        if (idx >= 0) sessions[idx] = updated else sessions.add(0, updated)
+        writeSessionsLocked(context, sessions)
+        _sessionsFlow.value = sessions.sortedByDescending { it.updatedAtMs }
+    }
+
+    fun createNewChatSession(context: Context): String {
+        val newId = "s_${System.currentTimeMillis()}"
+        synchronized(lock) {
+            saveCurrentMessagesToSessionLocked(context)
+            val sp = prefs(context)
+            sp.edit()
+                .putString(KEY_ACTIVE_SESSION, newId)
+                .putString(KEY_CHAT, "[]")
+                .putString("$KEY_SESSION_PREFIX$newId", "[]")
+                .apply()
+            val sessions = refreshSessions(context).toMutableList()
+            sessions.add(0, ChatSession(id = newId, title = "New Chat", updatedAtMs = System.currentTimeMillis(), messageCount = 0))
+            writeSessionsLocked(context, sessions)
+            _activeSessionIdFlow.value = newId
+            _sessionsFlow.value = sessions
+            _chatFlow.value = emptyList()
+        }
+        return newId
+    }
+
+    fun switchChatSession(context: Context, sessionId: String) {
+        synchronized(lock) {
+            saveCurrentMessagesToSessionLocked(context)
+            val sp = prefs(context)
+            val savedJson = sp.getString("$KEY_SESSION_PREFIX$sessionId", "[]") ?: "[]"
+            sp.edit()
+                .putString(KEY_ACTIVE_SESSION, sessionId)
+                .putString(KEY_CHAT, savedJson)
+                .apply()
+            _activeSessionIdFlow.value = sessionId
+            _chatFlow.value = readChatLocked(context)
+        }
+        refreshSessions(context)
+    }
+
+    fun deleteChatSession(context: Context, sessionId: String) {
+        synchronized(lock) {
+            val sp = prefs(context)
+            val sessions = refreshSessions(context).filterNot { it.id == sessionId }.toMutableList()
+            sp.edit().remove("$KEY_SESSION_PREFIX$sessionId").apply()
+            if (sessions.isEmpty()) {
+                val freshId = "s_${System.currentTimeMillis()}"
+                sessions.add(ChatSession(id = freshId, title = "New Chat", messageCount = 0))
+                sp.edit().putString(KEY_ACTIVE_SESSION, freshId).putString(KEY_CHAT, "[]").apply()
+                _activeSessionIdFlow.value = freshId
+                _chatFlow.value = emptyList()
+            } else if (sp.getString(KEY_ACTIVE_SESSION, "default") == sessionId) {
+                val next = sessions.first()
+                val nextJson = sp.getString("$KEY_SESSION_PREFIX${next.id}", "[]") ?: "[]"
+                sp.edit().putString(KEY_ACTIVE_SESSION, next.id).putString(KEY_CHAT, nextJson).apply()
+                _activeSessionIdFlow.value = next.id
+                _chatFlow.value = readChatLocked(context)
+            }
+            writeSessionsLocked(context, sessions)
+            _sessionsFlow.value = sessions
+        }
     }
 }

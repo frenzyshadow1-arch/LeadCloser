@@ -340,6 +340,13 @@ data class ChatMessage(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+data class ChatSession(
+    val id: String,
+    val title: String,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val messageCount: Int = 0
+)
+
 data class AiChatResult(
     val content: String,
     val usage: TokenUsage = TokenUsage(),
