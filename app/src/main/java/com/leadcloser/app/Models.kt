@@ -117,6 +117,7 @@ data class ModelInfo(
 enum class ChatMode(val label: String) {
     INSTANT("Instant"),
     THINK("Think"),
+    DEEP_THINK("Deep Thinking"),
     RESEARCH("Research");
 
     companion object {
@@ -167,7 +168,6 @@ data class ProfileQuotaStats(
         balanceLabel.isNotBlank() -> balanceLabel
         remainingTokens != null -> "${QuotaStats.formatCompact(remainingTokens)} left"
         remainingRequests != null -> "${remainingRequests} req left"
-        fallbackTotalQuota > 0L -> "${QuotaStats.formatCompact((fallbackTotalQuota - usedTokens).coerceAtLeast(0L))} left"
         else -> "${QuotaStats.formatCompact(usedTokens)} used"
     }
 }

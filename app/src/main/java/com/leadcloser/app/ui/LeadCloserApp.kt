@@ -2529,6 +2529,56 @@ private fun SettingsScreen(
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = ttsModel,
+                                    onValueChange = { ttsModel = it },
+                                    label = { Text("Cloud TTS Model") },
+                                    placeholder = { Text("playai-tts or tts-1") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = ttsVoice,
+                                    onValueChange = { ttsVoice = it },
+                                    label = { Text("Voice") },
+                                    placeholder = { Text("Fritz-PlayAI") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterChip(
+                                    selected = ttsModel.equals("playai-tts", ignoreCase = true),
+                                    onClick = {
+                                        ttsModel = "playai-tts"
+                                        ttsVoice = "Fritz-PlayAI"
+                                        onSaveSettings(buildCurrentSettings().copy(ttsModel = "playai-tts", ttsVoice = "Fritz-PlayAI"))
+                                    },
+                                    label = { Text("Groq (playai-tts)", fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = ForestGreen,
+                                        selectedLabelColor = Color.White
+                                    )
+                                )
+                                FilterChip(
+                                    selected = ttsModel.equals("tts-1", ignoreCase = true),
+                                    onClick = {
+                                        ttsModel = "tts-1"
+                                        ttsVoice = "alloy"
+                                        onSaveSettings(buildCurrentSettings().copy(ttsModel = "tts-1", ttsVoice = "alloy"))
+                                    },
+                                    label = { Text("OpenAI (tts-1)", fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = Bronze,
+                                        selectedLabelColor = Color.White
+                                    )
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {

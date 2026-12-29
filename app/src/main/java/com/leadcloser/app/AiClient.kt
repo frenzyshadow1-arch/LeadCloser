@@ -528,11 +528,11 @@ object AiClient {
     ): String {
         // Ultra-concise prompt for casual greetings / simple Q&A (cuts token bloat massively!)
         if (!needsBusinessContext && !deepResearch && !demoHtmlMode && !planMode) {
-            return "You are LeadCloser AI, a helpful and concise Hinglish assistant. Reply naturally in short, clear messages. Do NOT paste unsolicited demo links or sales pitches unless asked."
+            return "You are LeadCloser AI, a helpful and concise Hinglish assistant. Reply ONLY in Roman Hinglish or Devanagari Hindi. NEVER use Arabic or Urdu script. Do NOT paste unsolicited demo links or sales pitches unless asked."
         }
 
         val sb = StringBuilder()
-        sb.append("You are LeadCloser AI, a sharp Hinglish assistant for an Indian web/bot studio.\n")
+        sb.append("You are LeadCloser AI, a sharp Hinglish assistant for an Indian web/bot studio. Reply ONLY in Roman Hinglish or Devanagari Hindi. NEVER use Arabic or Urdu script.\n")
 
         if (needsBusinessContext) {
             val ownHandles = settings.parsedOwnHandles()

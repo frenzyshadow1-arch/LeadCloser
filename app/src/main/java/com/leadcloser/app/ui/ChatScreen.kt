@@ -172,7 +172,9 @@ internal fun ChatScreen(
     val playingAudioPath by VoiceGenClient.playingPathFlow.collectAsState()
 
     var showModelMenu by remember { mutableStateOf(false) }
+    var showModeMenu by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var researchEnabled by remember { mutableStateOf(false) }
     var showErrorDetails by remember { mutableStateOf<String?>(null) }
     var showTemplateDialog by remember { mutableStateOf(false) }
     var previewHtml by remember { mutableStateOf<String?>(null) }
@@ -373,8 +375,8 @@ internal fun ChatScreen(
             attachedFileLabel = ""
         }
 
-        val useResearch = chatMode == ChatMode.RESEARCH
-        val useThink = chatMode == ChatMode.THINK
+        val useResearch = researchEnabled || chatMode == ChatMode.RESEARCH
+        val useThink = chatMode == ChatMode.THINK || chatMode == ChatMode.DEEP_THINK
         ChatRepository.sendPrompt(
             context = context,
             promptText = text,
@@ -626,6 +628,69 @@ internal fun ChatScreen(
                         }
                     }
 
+                    // Mode Dropdown right beside the auto model picker: Instant / Think / Deep Thinking
+                    Box {
+                        Surface(
+                            onClick = { showModeMenu = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (chatMode == ChatMode.INSTANT) WarmIvory else ForestGreen,
+                            border = BorderStroke(1.dp, if (chatMode == ChatMode.INSTANT) BronzeDividerColor else ForestGreen)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = chatMode.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (chatMode == ChatMode.INSTANT) InkDark else Color.White,
+                                    maxLines = 1
+                                )
+                                Icon(
+                                    Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = "Select mode",
+                                    tint = if (chatMode == ChatMode.INSTANT) InkMuted else Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showModeMenu,
+                            onDismissRequest = { showModeMenu = false },
+                            modifier = Modifier.widthIn(min = 170.dp)
+                        ) {
+                            listOf(ChatMode.INSTANT, ChatMode.THINK, ChatMode.DEEP_THINK).forEach { mode ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = mode.label,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (chatMode == mode) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (chatMode == mode) ForestGreen else InkDark
+                                        )
+                                    },
+                                    onClick = {
+                                        showModeMenu = false
+                                        chatMode = mode
+                                        val level = when (mode) {
+                                            ChatMode.INSTANT -> ThinkLevel.OFF
+                                            ChatMode.THINK -> ThinkLevel.MED
+                                            ChatMode.DEEP_THINK -> ThinkLevel.HIGH
+                                            ChatMode.RESEARCH -> ThinkLevel.MED
+                                        }
+                                        onSelectThinkLevel(level)
+                                        LeadStore.saveSettings(
+                                            context,
+                                            settings.copy(chatMode = mode, thinkLevel = level, thinkMode = level != ThinkLevel.OFF)
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -659,35 +724,6 @@ internal fun ChatScreen(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
-                    }
-                }
-
-                // Row 2: Strictly 3 clean modes — Instant, Think, Research
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    ChatMode.entries.forEach { mode ->
-                        ModeTogglePill(
-                            label = mode.label,
-                            selected = chatMode == mode,
-                            onClick = {
-                                chatMode = mode
-                                val level = when (mode) {
-                                    ChatMode.INSTANT -> ThinkLevel.OFF
-                                    ChatMode.THINK -> ThinkLevel.HIGH
-                                    ChatMode.RESEARCH -> ThinkLevel.MED
-                                }
-                                onSelectThinkLevel(level)
-                                LeadStore.saveSettings(
-                                    context,
-                                    settings.copy(chatMode = mode, thinkLevel = level, thinkMode = level != ThinkLevel.OFF)
-                                )
-                            }
-                        )
                     }
                 }
 
@@ -941,6 +977,34 @@ internal fun ChatScreen(
                             onDismissRequest = { showAttachMenu = false },
                             modifier = Modifier.widthIn(min = 240.dp)
                         ) {
+                            DropdownMenuItem(
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Outlined.Psychology,
+                                        null,
+                                        tint = if (researchEnabled) ForestGreen else Bronze,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                text = {
+                                    Text(
+                                        text = if (researchEnabled) "Research Mode: ON ✓" else "Research Mode (Web Search)",
+                                        fontSize = 13.sp,
+                                        fontWeight = if (researchEnabled) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (researchEnabled) ForestGreen else InkDark,
+                                        maxLines = 1
+                                    )
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    researchEnabled = !researchEnabled
+                                    ChatRepository.showBanner(
+                                        if (researchEnabled) "Research Mode ON" else "Research Mode OFF",
+                                        BannerType.INFO
+                                    )
+                                }
+                            )
+                            HorizontalDivider(color = HairlineBorder)
                             DropdownMenuItem(
                                 leadingIcon = { Icon(Icons.Outlined.AddPhotoAlternate, null, tint = ForestGreen, modifier = Modifier.size(18.dp)) },
                                 text = { Text("Upload Photo", fontSize = 13.sp, maxLines = 1) },
