@@ -52,15 +52,14 @@ object VoiceGenClient {
             return@withContext Result.failure(IllegalArgumentException("Text is empty"))
         }
 
-        // 1. Try Cloud OpenAI-compatible /audio/speech if configured
-        val cloudBase = settings.ttsBaseUrl.trim()
-            .ifBlank { settings.apiBaseUrl.trim() }
+        // 1. Reuse the active Chat provider's Base URL & API Key for /audio/speech
+        val cloudBase = settings.apiBaseUrl.trim()
             .trimEnd('/')
             .removeSuffix("/chat/completions")
             .removeSuffix("/models")
             .removeSuffix("/audio/speech")
             .trimEnd('/')
-        val cloudKey = settings.ttsApiKey.trim().ifBlank { settings.apiKey.trim() }
+        val cloudKey = settings.apiKey.trim()
 
         if (cloudBase.isNotEmpty() && cloudKey.isNotEmpty()) {
             val cloudResult = runCatching {

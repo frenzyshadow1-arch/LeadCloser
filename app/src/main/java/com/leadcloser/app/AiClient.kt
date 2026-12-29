@@ -2,6 +2,7 @@ package com.leadcloser.app
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,6 +15,7 @@ import java.util.Locale
 
 object AiClient {
 
+    private const val USER_AGENT = "LeadCloser-Android/1.0"
     private val THINK_TAG_REGEX = Regex("(?s)<think>.*?</think>")
     private val APP_ACTION_REGEX = Regex("(?s)<APP_ACTION>\\s*(.*?)\\s*</APP_ACTION>")
 
@@ -29,6 +31,14 @@ object AiClient {
         val modelId: String
     )
 
+    data class VerifyProbeResult(
+        val status: ModelAccessStatus,
+        val remoteQuota: RemoteQuotaSnapshot?,
+        val httpCode: Int = 0,
+        val retryAfterSeconds: Int = 0,
+        val detail: String = ""
+    )
+
     fun resolveRouteCandidates(context: Context, settings: AppSettings): List<RouteCandidate> {
         val profiles = LeadStore.refreshProfiles(context)
         val models = LeadStore.refreshModels(context)
@@ -36,13 +46,14 @@ object AiClient {
         val activeProvider = settings.detectedProvider.ifBlank {
             ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey, models)
         }
+        val activeKey = settings.activeProfileKey()
 
         // Explicit manual model selected
         if (settings.model.isNotBlank() && !settings.model.equals(AppSettings.AUTO_MODEL_ID, ignoreCase = true)) {
             return listOf(
                 RouteCandidate(
                     settings = settings,
-                    profileKey = settings.activeProfileKey(),
+                    profileKey = activeKey,
                     providerLabel = activeProvider,
                     modelId = settings.model
                 )
@@ -60,14 +71,24 @@ object AiClient {
             }
         }
 
-        // 1. Prioritize verified WORKING models across active + saved profiles
-        val workingModels = models.filter { it.accessStatus == ModelAccessStatus.WORKING }
-        workingModels.forEach { m ->
-            val matchProfile = profiles.firstOrNull { it.id == m.profileKey || it.baseUrl.trimEnd('/').equals(m.profileKey, ignoreCase = true) }
-            when {
-                m.profileKey.isBlank() || m.profileKey == settings.activeProfileKey() ->
-                    addCandidate(settings, settings.activeProfileKey(), activeProvider, m.id)
-                matchProfile != null ->
+        // 1. STRICTLY prefer verified WORKING models on the ACTIVE key first (never rely on ":free" labels!)
+        models
+            .filter {
+                it.accessStatus == ModelAccessStatus.WORKING &&
+                    (it.profileKey == activeKey || it.profileKey.isBlank())
+            }
+            .forEach { m ->
+                addCandidate(settings, activeKey, activeProvider, m.id)
+            }
+
+        // 2. Then verified WORKING models on other saved profiles
+        models
+            .filter { it.accessStatus == ModelAccessStatus.WORKING && it.profileKey.isNotBlank() && it.profileKey != activeKey }
+            .forEach { m ->
+                val matchProfile = profiles.firstOrNull {
+                    it.id == m.profileKey || it.baseUrl.trimEnd('/').equals(m.profileKey, ignoreCase = true)
+                }
+                if (matchProfile != null) {
                     addCandidate(
                         settings.copy(
                             apiBaseUrl = matchProfile.baseUrl,
@@ -79,43 +100,26 @@ object AiClient {
                         matchProfile.detectedCompany,
                         m.id
                     )
+                }
             }
-        }
 
-        // 2. Active profile's free / unknown models (skip CREDITS_REQUIRED & NO_ACCESS)
-        val activeKey = settings.activeProfileKey()
-        models
-            .filter {
-                (it.profileKey.isBlank() || it.profileKey == activeKey) &&
-                    it.accessStatus != ModelAccessStatus.CREDITS_REQUIRED &&
-                    it.accessStatus != ModelAccessStatus.NO_ACCESS
-            }
-            .take(5)
-            .forEach { m -> addCandidate(settings, activeKey, activeProvider, m.id) }
-
-        // 3. Fallback to any other saved profiles' first accessible models
-        profiles.forEach { p ->
-            if (p.baseUrl.isBlank()) return@forEach
-            val pSettings = settings.copy(
-                apiBaseUrl = p.baseUrl,
-                apiKey = p.apiKey,
-                detectedProvider = p.detectedCompany,
-                activeProfileId = p.id
-            )
+        // 3. Only if NO verified WORKING models exist yet, try up to 3 UNKNOWN models on active key
+        if (candidates.isEmpty()) {
             models
                 .filter {
-                    it.profileKey == p.id &&
-                        it.accessStatus != ModelAccessStatus.CREDITS_REQUIRED &&
-                        it.accessStatus != ModelAccessStatus.NO_ACCESS
+                    (it.profileKey == activeKey || it.profileKey.isBlank()) &&
+                        it.accessStatus == ModelAccessStatus.UNKNOWN
                 }
-                .take(2)
-                .forEach { m -> addCandidate(pSettings, p.id, p.detectedCompany, m.id) }
+                .take(3)
+                .forEach { m -> addCandidate(settings, activeKey, activeProvider, m.id) }
         }
 
+        // 4. Last fallback if model list is empty
         if (candidates.isEmpty() && settings.apiBaseUrl.isNotBlank()) {
             addCandidate(settings, activeKey, activeProvider, AppSettings.DEFAULT_MODEL)
         }
-        return candidates.take(6)
+
+        return candidates.take(4)
     }
 
     suspend fun classifyAndDraft(
@@ -157,9 +161,7 @@ object AiClient {
         val historyBlock = if (recentHistory.isNotEmpty()) {
             "Recent messages from this sender (oldest to newest):\n" +
                 recentHistory.takeLast(6).joinToString("\n") { "- $it" } + "\n\n"
-        } else {
-            ""
-        }
+        } else ""
         val userPrompt = "Platform: $platform\nSender: $sender\n${historyBlock}Latest Message: $message"
 
         val messagesArray = JSONArray().apply {
@@ -183,8 +185,12 @@ object AiClient {
         var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No configured AI provider")
         var usedModel = ""
         var usedProvider = ""
+        var hit429OnProfile: String? = null
 
         for (candidate in candidates) {
+            // Avoid hammering the same key after a 429 rate-limit response
+            if (hit429OnProfile == candidate.profileKey) continue
+
             val response = callChatCompletions(
                 settings = candidate.settings,
                 messages = messagesArray,
@@ -216,7 +222,12 @@ object AiClient {
                 )
             }
             lastResponse = response
-            if (response.httpCode !in listOf(402, 403, 404, 429)) break
+            if (response.httpCode == 429) {
+                hit429OnProfile = candidate.profileKey
+                delay(1_000L)
+            } else if (response.httpCode !in listOf(402, 403, 404)) {
+                break
+            }
         }
 
         AiClassificationResult(
@@ -235,6 +246,10 @@ object AiClient {
         settings: AppSettings,
         conversation: List<ChatMessage>,
         enableThinking: Boolean,
+        deepResearch: Boolean = false,
+        attachedImageBase64: String? = null,
+        attachedImageMime: String = "image/jpeg",
+        attachedFileText: String? = null,
         context: Context? = null
     ): AiChatResult = withContext(Dispatchers.IO) {
         val ownHandles = settings.parsedOwnHandles()
@@ -247,12 +262,19 @@ object AiClient {
             "Pricing info not yet configured in Settings."
         }
 
+        val researchRule = if (deepResearch) {
+            """
+            DEEP RESEARCH MODE IS ON:
+            Think deeply and provide a structured, comprehensive, step-by-step analysis with clear headings, comparisons, pros/cons, pricing strategy, and actionable next steps.
+            """.trimIndent()
+        } else ""
+
         val systemPrompt = """
             You are LeadCloser AI, a sharp Hinglish freelance & sales closing assistant for an Indian web/bot development studio.
             Demo link: ${settings.demoUrl}
-            Think Mode: ${if (enableThinking) "ON" else "OFF"}
             $handleNote
             $pricingNote
+            $researchRule
             Help draft polite, persuasive Hinglish replies, handle price objections, write follow-ups, and close deals concisely.
 
             APP CONTROL (IMPORTANT):
@@ -272,11 +294,31 @@ object AiClient {
             Never include <APP_ACTION> unless the user asked to update a setting or generate a photo.
         """.trimIndent()
 
+        val recent = conversation.takeLast(14)
         val messagesArray = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
-            conversation.takeLast(14).forEach { msg ->
+            recent.forEachIndexed { idx, msg ->
                 val role = if (msg.role == "assistant") "assistant" else "user"
-                put(JSONObject().put("role", role).put("content", msg.content))
+                val isLastUser = idx == recent.lastIndex && role == "user"
+                val textBody = if (isLastUser && !attachedFileText.isNullOrBlank()) {
+                    "${msg.content}\n\n[Attached File Content]:\n${attachedFileText.take(6_000)}"
+                } else {
+                    msg.content
+                }
+
+                if (isLastUser && !attachedImageBase64.isNullOrBlank()) {
+                    val contentParts = JSONArray().apply {
+                        put(JSONObject().put("type", "text").put("text", textBody))
+                        put(
+                            JSONObject()
+                                .put("type", "image_url")
+                                .put("image_url", JSONObject().put("url", "data:$attachedImageMime;base64,$attachedImageBase64"))
+                        )
+                    }
+                    put(JSONObject().put("role", role).put("content", contentParts))
+                } else {
+                    put(JSONObject().put("role", role).put("content", textBody))
+                }
             }
         }
 
@@ -296,13 +338,16 @@ object AiClient {
         var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No configured AI provider")
         var usedModel = ""
         var usedProvider = ""
+        var hit429OnProfile: String? = null
 
         for (candidate in candidates) {
+            if (hit429OnProfile == candidate.profileKey) continue
+
             val response = callChatCompletions(
                 settings = candidate.settings,
                 messages = messagesArray,
-                temperature = 0.5,
-                enableThinking = enableThinking
+                temperature = if (deepResearch) 0.4 else 0.5,
+                enableThinking = enableThinking || deepResearch
             )
             usedModel = candidate.modelId
             usedProvider = candidate.providerLabel
@@ -346,7 +391,12 @@ object AiClient {
                 )
             }
             lastResponse = response
-            if (response.httpCode !in listOf(402, 403, 404, 429)) break
+            if (response.httpCode == 429) {
+                hit429OnProfile = candidate.profileKey
+                delay(1_000L)
+            } else if (response.httpCode !in listOf(402, 403, 404)) {
+                break
+            }
         }
 
         AiChatResult(
@@ -362,15 +412,14 @@ object AiClient {
     suspend fun verifyModelAccess(
         settings: AppSettings,
         modelId: String
-    ): Pair<ModelAccessStatus, RemoteQuotaSnapshot?> = withContext(Dispatchers.IO) {
+    ): VerifyProbeResult = withContext(Dispatchers.IO) {
         val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
-        if (rootBase.isEmpty()) return@withContext ModelAccessStatus.ERROR to null
+        if (rootBase.isEmpty()) return@withContext VerifyProbeResult(ModelAccessStatus.ERROR, null, detail = "Empty URL")
 
         val payload = JSONObject().apply {
             put("model", modelId)
             put("max_tokens", 1)
             put("temperature", 0)
-            put("enable_thinking", false)
             put(
                 "messages",
                 JSONArray().put(JSONObject().put("role", "user").put("content", "hi"))
@@ -381,9 +430,10 @@ object AiClient {
         try {
             connection = (URL("$rootBase/chat/completions").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 8_000
-                readTimeout = 12_000
+                connectTimeout = 10_000
+                readTimeout = 15_000
                 doOutput = true
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
                 if (settings.apiKey.isNotBlank()) {
@@ -396,6 +446,13 @@ object AiClient {
             }
             val code = connection.responseCode
             val quota = extractQuotaFromHeaders(connection, "Headers")
+            val retryAfter = connection.getHeaderField("retry-after")?.trim()?.toIntOrNull() ?: 0
+            val errDetail = if (code !in 200..299) {
+                connection.errorStream?.let { s ->
+                    runCatching { BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } }.getOrDefault("")
+                }.orEmpty().take(120)
+            } else ""
+
             val status = when {
                 code in 200..299 -> ModelAccessStatus.WORKING
                 code == 402 -> ModelAccessStatus.CREDITS_REQUIRED
@@ -403,9 +460,9 @@ object AiClient {
                 code == 429 -> ModelAccessStatus.RATE_LIMITED
                 else -> ModelAccessStatus.ERROR
             }
-            status to quota
-        } catch (_: Exception) {
-            ModelAccessStatus.ERROR to null
+            VerifyProbeResult(status, quota, code, retryAfter, errDetail)
+        } catch (e: Exception) {
+            VerifyProbeResult(ModelAccessStatus.ERROR, null, detail = e.message.orEmpty().take(100))
         } finally {
             connection?.disconnect()
         }
@@ -440,6 +497,7 @@ object AiClient {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 20_000
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
                 if (settings.apiKey.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
@@ -483,7 +541,7 @@ object AiClient {
 
         val sortedModels = models
             .distinctBy { it.id }
-            .sortedWith(compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) })
+            .sortedWith(compareBy { it.id.lowercase(Locale.US) })
 
         SyncResult(
             detectedProvider = detectedProvider,
@@ -507,6 +565,7 @@ object AiClient {
                 requestMethod = "GET"
                 connectTimeout = 6_000
                 readTimeout = 8_000
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
                 if (settings.apiKey.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
@@ -581,6 +640,7 @@ object AiClient {
                 requestMethod = "GET"
                 connectTimeout = 5_000
                 readTimeout = 6_000
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Authorization", "Bearer $apiKey")
             }
@@ -657,10 +717,25 @@ object AiClient {
             return RawCompletionResponse("", TokenUsage(), error = "API Base URL is empty. Configure it in Settings.")
         }
 
+        // First attempt: omit enable_thinking when false so strict gateways (Malibu/Groq/Cerebras) never reject unknown fields.
+        val first = executeChatPost(rootBase, settings, messages, temperature, includeThinking = enableThinking)
+        if (first.httpCode in listOf(400, 422) && enableThinking) {
+            return executeChatPost(rootBase, settings, messages, temperature, includeThinking = false)
+        }
+        return first
+    }
+
+    private fun executeChatPost(
+        rootBase: String,
+        settings: AppSettings,
+        messages: JSONArray,
+        temperature: Double,
+        includeThinking: Boolean
+    ): RawCompletionResponse {
         val payload = JSONObject().apply {
             put("model", settings.model.ifBlank { AppSettings.DEFAULT_MODEL })
             put("temperature", temperature)
-            put("enable_thinking", enableThinking)
+            if (includeThinking) put("enable_thinking", true)
             put("messages", messages)
         }
 
@@ -672,6 +747,7 @@ object AiClient {
                 connectTimeout = 15_000
                 readTimeout = 45_000
                 doOutput = true
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "application/json")
                 if (settings.apiKey.isNotBlank()) {
@@ -693,7 +769,8 @@ object AiClient {
             }.orEmpty()
 
             if (code !in 200..299) {
-                return RawCompletionResponse("", TokenUsage(), headerQuota, code, "HTTP $code: ${body.take(200)}")
+                val retryAfter = connection.getHeaderField("retry-after")?.trim()?.let { " (retry after ${it}s)" }.orEmpty()
+                return RawCompletionResponse("", TokenUsage(), headerQuota, code, "HTTP $code$retryAfter: ${body.take(200)}")
             }
 
             val root = JSONObject(body)

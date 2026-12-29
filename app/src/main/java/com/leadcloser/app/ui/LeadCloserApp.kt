@@ -10,6 +10,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.Settings
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -45,14 +47,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.BusinessCenter
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
@@ -62,6 +67,7 @@ import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PlaylistAddCheck
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -1059,19 +1065,77 @@ private fun ChatScreen(
     val playingAudioPath by VoiceGenClient.playingPathFlow.collectAsState()
     var generatingVoiceForId by remember { mutableStateOf<String?>(null) }
 
+    var plusMenuExpanded by remember { mutableStateOf(false) }
+    var deepResearchMode by remember { mutableStateOf(false) }
+    var attachedImageBase64 by remember { mutableStateOf<String?>(null) }
+    var attachedImageLabel by remember { mutableStateOf("") }
+    var attachedFileText by remember { mutableStateOf<String?>(null) }
+    var attachedFileLabel by remember { mutableStateOf("") }
+
+    val chatImageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val encoded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                            ?: return@runCatching null
+                        val baos = ByteArrayOutputStream()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+                        bmp.recycle()
+                        Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                    }.getOrNull()
+                }
+                if (encoded != null) {
+                    attachedImageBase64 = encoded
+                    attachedImageLabel = "Photo attached"
+                    onNotify("Photo attached to chat")
+                } else {
+                    onNotify("Could not read selected photo")
+                }
+            }
+        }
+    }
+
+    val chatFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val fileText = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                            it.readText().take(6_000)
+                        }
+                    }.getOrNull()
+                }
+                if (!fileText.isNullOrBlank()) {
+                    attachedFileText = fileText
+                    attachedFileLabel = "Doc attached (${fileText.length} chars)"
+                    onNotify("Document attached to chat")
+                } else {
+                    onNotify("Could not read text from file")
+                }
+            }
+        }
+    }
+
     val pickerModels = remember(syncedModels, settings.model) {
+        val activeKey = settings.activeProfileKey()
         val autoItem = ModelInfo(
             id = AppSettings.AUTO_MODEL_ID,
             owner = "Smart",
             isFree = true,
             accessStatus = ModelAccessStatus.WORKING
         )
-        val sorted = syncedModels.sortedWith(
-            compareByDescending<ModelInfo> { it.accessStatus == ModelAccessStatus.WORKING }
-                .thenByDescending { it.isFree }
-                .thenBy { it.id.lowercase(Locale.US) }
-        )
-        listOf(autoItem) + sorted.filterNot { it.id == AppSettings.AUTO_MODEL_ID }
+        val activeModels = syncedModels
+            .filter { it.profileKey == activeKey || it.profileKey.isBlank() }
+            .sortedWith(
+                compareByDescending<ModelInfo> { it.accessStatus == ModelAccessStatus.WORKING }
+                    .thenBy { it.id.lowercase(Locale.US) }
+            )
+        listOf(autoItem) + activeModels.filterNot { it.id == AppSettings.AUTO_MODEL_ID }
     }
 
     LaunchedEffect(messages.size) {
@@ -1082,17 +1146,33 @@ private fun ChatScreen(
 
     fun sendMessage(overrideText: String? = null) {
         val text = (overrideText ?: draft).trim()
-        if (text.isEmpty() || isSending) return
+        if ((text.isEmpty() && attachedImageBase64 == null && attachedFileText == null) || isSending) return
         if (settings.apiBaseUrl.isBlank()) {
             onNotify("Configure API Base URL in Settings → AI & Models")
             return
         }
 
+        val displayMsg = buildString {
+            if (deepResearchMode) append("[Deep Research] ")
+            if (attachedImageLabel.isNotBlank()) append("[$attachedImageLabel] ")
+            if (attachedFileLabel.isNotBlank()) append("[$attachedFileLabel] ")
+            append(text.ifBlank { "Analyze attached item." })
+        }
+
         val userMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
             role = "user",
-            content = text
+            content = displayMsg
         )
+        val imgB64 = attachedImageBase64
+        val docText = attachedFileText
+        val useDeepResearch = deepResearchMode
+
+        attachedImageBase64 = null
+        attachedImageLabel = ""
+        attachedFileText = null
+        attachedFileLabel = ""
+
         LeadStore.appendChatMessage(context, userMsg)
         onDraftChange("")
         isSending = true
@@ -1104,6 +1184,9 @@ private fun ChatScreen(
                 settings = activeSettings,
                 conversation = conversationSnapshot,
                 enableThinking = activeSettings.thinkMode,
+                deepResearch = useDeepResearch,
+                attachedImageBase64 = imgB64,
+                attachedFileText = docText,
                 context = context
             )
             if (result.remoteQuota != null) {
@@ -1396,41 +1479,158 @@ private fun ChatScreen(
             }
         }
 
-        // Rounded Pill Input Bar + Circular Forest Green Send Button
+        // Rounded Pill Input Bar + Left '+' Upload/Mode Button + Circular Send Button
         Surface(color = WarmIvory, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = onDraftChange,
-                    placeholder = { Text("Ask AI, change settings, or generate photo...", fontSize = 14.sp) },
-                    shape = RoundedCornerShape(28.dp),
-                    maxLines = 4,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CardSurface,
-                        unfocusedContainerColor = CardSurface,
-                        focusedBorderColor = ForestGreen,
-                        unfocusedBorderColor = HairlineBorder
-                    ),
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Surface(
-                    onClick = { sendMessage() },
-                    enabled = !isSending && draft.isNotBlank(),
-                    shape = CircleShape,
-                    color = if (!isSending && draft.isNotBlank()) ForestGreen else HairlineBorder,
-                    modifier = Modifier.size(48.dp)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (deepResearchMode || attachedImageLabel.isNotBlank() || attachedFileLabel.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (deepResearchMode) {
+                            FilterChip(
+                                selected = true,
+                                onClick = { deepResearchMode = false },
+                                leadingIcon = { Icon(Icons.Outlined.Psychology, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Off", modifier = Modifier.size(14.dp)) },
+                                label = { Text("Deep Research", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ForestGreenSoft,
+                                    selectedLabelColor = ForestGreen
+                                )
+                            )
+                        }
+                        if (attachedImageLabel.isNotBlank()) {
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    attachedImageBase64 = null
+                                    attachedImageLabel = ""
+                                },
+                                leadingIcon = { Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp)) },
+                                label = { Text(attachedImageLabel, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BronzeSoft,
+                                    selectedLabelColor = InkDark
+                                )
+                            )
+                        }
+                        if (attachedFileLabel.isNotBlank()) {
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    attachedFileText = null
+                                    attachedFileLabel = ""
+                                },
+                                leadingIcon = { Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp)) },
+                                label = { Text(attachedFileLabel, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BronzeSoft,
+                                    selectedLabelColor = InkDark
+                                )
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (isSending) {
-                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
-                        } else {
-                            Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp))
+                    Box {
+                        Surface(
+                            onClick = { plusMenuExpanded = true },
+                            shape = CircleShape,
+                            color = CardSurface,
+                            border = BorderStroke(1.dp, BronzeDividerColor),
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Outlined.Add, contentDescription = "Upload or mode", tint = ForestGreen, modifier = Modifier.size(22.dp))
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = plusMenuExpanded,
+                            onDismissRequest = { plusMenuExpanded = false },
+                            modifier = Modifier.background(CardSurface)
+                        ) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, tint = ForestGreen) },
+                                text = { Text("Upload Photo", fontSize = 13.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    chatImageLauncher.launch("image/*")
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.Description, contentDescription = null, tint = Bronze) },
+                                text = { Text("Upload Text / Doc", fontSize = 13.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    chatFileLauncher.launch("text/*")
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.Psychology, contentDescription = null, tint = ForestGreen) },
+                                text = { Text(if (deepResearchMode) "Turn Off Deep Research" else "Deep Research Mode", fontSize = 13.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    deepResearchMode = !deepResearchMode
+                                    onNotify(if (deepResearchMode) "Deep Research ON" else "Deep Research OFF")
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Bronze) },
+                                text = { Text("Generate Free Photo", fontSize = 13.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    onDraftChange("Ek royal blue chanderi kurti ki boutique product photo bana do")
+                                }
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        placeholder = { Text(if (deepResearchMode) "Ask for deep research..." else "Ask AI or tap + to upload...", fontSize = 14.sp) },
+                        shape = RoundedCornerShape(28.dp),
+                        maxLines = 4,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = CardSurface,
+                            unfocusedContainerColor = CardSurface,
+                            focusedBorderColor = ForestGreen,
+                            unfocusedBorderColor = HairlineBorder
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Spacer(Modifier.width(8.dp))
+
+                    val canSend = !isSending && (draft.isNotBlank() || attachedImageBase64 != null || attachedFileText != null)
+                    Surface(
+                        onClick = { sendMessage() },
+                        enabled = canSend,
+                        shape = CircleShape,
+                        color = if (canSend) ForestGreen else HairlineBorder,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isSending) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                            } else {
+                                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
                 }
@@ -2545,8 +2745,15 @@ private fun SettingsScreen(
                         }
                     }
 
-                    if (syncedModels.isNotEmpty()) {
-                        val visibleModels = if (freeOnly) syncedModels.filter { it.isFree } else syncedModels
+                    val currentKey = buildCurrentSettings(detectedLabel).activeProfileKey()
+                    val activeKeyModels = syncedModels.filter { it.profileKey == currentKey || it.profileKey.isBlank() }
+                    if (activeKeyModels.isNotEmpty()) {
+                        val workingTotal = activeKeyModels.count { it.accessStatus == ModelAccessStatus.WORKING }
+                        val visibleModels = if (freeOnly) {
+                            activeKeyModels.filter { it.accessStatus == ModelAccessStatus.WORKING }
+                        } else {
+                            activeKeyModels
+                        }
                         Card(
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(containerColor = CardSurface),
@@ -2559,15 +2766,18 @@ private fun SettingsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("Synced Models (${visibleModels.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestGreen)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("$detectedLabel Models (${visibleModels.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestGreen)
+                                        Text("Verified working on this key: $workingTotal", fontSize = 11.sp, color = InkMuted)
+                                    }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Free Only", fontSize = 12.sp, color = InkMuted)
+                                        Text("Working Only", fontSize = 11.sp, color = InkMuted)
                                         Spacer(Modifier.width(6.dp))
                                         Switch(
                                             checked = freeOnly,
                                             onCheckedChange = {
                                                 freeOnly = it
-                                                onSaveSettings(buildCurrentSettings().copy(freeModelsOnly = it))
+                                                onSaveSettings(buildCurrentSettings(detectedLabel).copy(freeModelsOnly = it))
                                             },
                                             colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
                                         )
@@ -2587,29 +2797,38 @@ private fun SettingsScreen(
                                                 onNotify("Verification cancelled")
                                                 return@OutlinedButton
                                             }
-                                            val target = buildCurrentSettings()
+                                            val target = buildCurrentSettings(detectedLabel)
                                             if (target.apiBaseUrl.isBlank()) {
                                                 onNotify("Enter API Base URL first")
                                                 return@OutlinedButton
                                             }
-                                            val toCheck = visibleModels.take(15)
+                                            val toCheck = activeKeyModels.take(10)
                                             val pKey = target.activeProfileKey()
                                             verifyJob = scope.launch {
                                                 var workingCount = 0
-                                                toCheck.forEachIndexed { idx, m ->
+                                                var stopped429 = false
+                                                for ((idx, m) in toCheck.withIndex()) {
                                                     verifyProgress = "Checking ${idx + 1}/${toCheck.size}..."
-                                                    val (status, liveQuota) = AiClient.verifyModelAccess(target, m.id)
-                                                    if (status == ModelAccessStatus.WORKING) workingCount++
-                                                    LeadStore.updateModelAccessStatus(context, m.id, pKey, status)
-                                                    if (liveQuota != null) {
-                                                        LeadStore.saveRemoteQuota(context, liveQuota)
-                                                        LeadStore.recordProfileUsage(context, pKey, 0, liveQuota)
+                                                    val probe = AiClient.verifyModelAccess(target, m.id)
+                                                    if (probe.status == ModelAccessStatus.WORKING) workingCount++
+                                                    LeadStore.updateModelAccessStatus(context, m.id, pKey, probe.status)
+                                                    if (probe.remoteQuota != null) {
+                                                        LeadStore.saveRemoteQuota(context, probe.remoteQuota)
+                                                        LeadStore.recordProfileUsage(context, pKey, 0, probe.remoteQuota)
                                                     }
-                                                    delay(400L)
+                                                    if (probe.httpCode == 429) {
+                                                        stopped429 = true
+                                                        val waitHint = if (probe.retryAfterSeconds > 0) " (wait ${probe.retryAfterSeconds}s)" else ""
+                                                        onNotify("Stopped: HTTP 429 rate limit$waitHint. Try fewer checks.")
+                                                        break
+                                                    }
+                                                    if (idx < toCheck.lastIndex) delay(2_000L)
                                                 }
                                                 verifyProgress = ""
                                                 verifyJob = null
-                                                onNotify("Verified ${toCheck.size} models: $workingCount working")
+                                                if (!stopped429) {
+                                                    onNotify("Verified ${toCheck.size} models: $workingCount working")
+                                                }
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
@@ -2625,7 +2844,7 @@ private fun SettingsScreen(
                                     OutlinedButton(
                                         onClick = {
                                             model = AppSettings.AUTO_MODEL_ID
-                                            onSaveSettings(buildCurrentSettings().copy(model = AppSettings.AUTO_MODEL_ID))
+                                            onSaveSettings(buildCurrentSettings(detectedLabel).copy(model = AppSettings.AUTO_MODEL_ID))
                                             onNotify("Switched to Auto (Smart)")
                                         },
                                         shape = RoundedCornerShape(8.dp),
@@ -2635,12 +2854,21 @@ private fun SettingsScreen(
                                     }
                                 }
 
+                                if (visibleModels.isEmpty()) {
+                                    Text(
+                                        text = "No verified working models on this key yet. Turn off 'Working Only' and tap 'Verify Key Access'.",
+                                        fontSize = 12.sp,
+                                        color = InkMuted,
+                                        modifier = Modifier.padding(vertical = 6.dp)
+                                    )
+                                }
+
                                 visibleModels.take(30).forEach { m ->
                                     val selected = m.id == model
                                     Surface(
                                         onClick = {
                                             model = m.id
-                                            onSaveSettings(buildCurrentSettings().copy(model = m.id))
+                                            onSaveSettings(buildCurrentSettings(detectedLabel).copy(model = m.id))
                                             onNotify("Selected ${m.id.substringAfterLast("/")}")
                                         },
                                         shape = RoundedCornerShape(8.dp),
@@ -2653,56 +2881,22 @@ private fun SettingsScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
                                             Text(m.id, fontSize = 12.sp, color = InkDark, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                            if (m.accessStatus != ModelAccessStatus.UNKNOWN) {
-                                                Spacer(Modifier.width(6.dp))
-                                                val (bg, fg) = when (m.accessStatus) {
-                                                    ModelAccessStatus.WORKING -> SuccessGreenSoft to SuccessGreen
-                                                    ModelAccessStatus.CREDITS_REQUIRED -> BronzeSoft to Bronze
-                                                    ModelAccessStatus.RATE_LIMITED -> Color(0xFFFFF3E0) to Color(0xFFE65100)
-                                                    else -> Color(0xFFFBE9E7) to ErrorRed
-                                                }
-                                                Surface(color = bg, shape = RoundedCornerShape(4.dp)) {
-                                                    Text(m.accessStatus.badge, color = fg, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
-                                                }
+                                            Spacer(Modifier.width(6.dp))
+                                            val (bg, fg, labelText) = when (m.accessStatus) {
+                                                ModelAccessStatus.WORKING -> Triple(SuccessGreenSoft, SuccessGreen, "Working")
+                                                ModelAccessStatus.CREDITS_REQUIRED -> Triple(BronzeSoft, Bronze, "Credits")
+                                                ModelAccessStatus.RATE_LIMITED -> Triple(Color(0xFFFFF3E0), Color(0xFFE65100), "429 Wait")
+                                                ModelAccessStatus.NO_ACCESS -> Triple(Color(0xFFFBE9E7), ErrorRed, "No Access")
+                                                ModelAccessStatus.ERROR -> Triple(Color(0xFFFBE9E7), ErrorRed, "Error")
+                                                ModelAccessStatus.UNKNOWN -> Triple(SoftSand, InkMuted, "Unchecked")
                                             }
-                                            if (m.isFree) {
-                                                Spacer(Modifier.width(4.dp))
-                                                Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(4.dp)) {
-                                                    Text("FREE", color = SuccessGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
-                                                }
+                                            Surface(color = bg, shape = RoundedCornerShape(4.dp)) {
+                                                Text(labelText, color = fg, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    // Cloud Voice (TTS) Card (optional; falls back to Android Device TTS)
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = CardSurface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                        border = BorderStroke(1.dp, HairlineBorder)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Cloud Voice (TTS) — Optional", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
-                            Text("Leave blank to reuse your main API or fall back to built-in Android TTS (0 tokens).", fontSize = 11.sp, color = InkMuted)
-                            OutlinedTextField(value = ttsBaseUrl, onValueChange = { ttsBaseUrl = it }, label = { Text("TTS Base URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                            OutlinedTextField(value = ttsApiKey, onValueChange = { ttsApiKey = it }, label = { Text("TTS API Key (optional)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(value = ttsModel, onValueChange = { ttsModel = it }, label = { Text("Model") }, singleLine = true, modifier = Modifier.weight(1f))
-                                OutlinedTextField(value = ttsVoice, onValueChange = { ttsVoice = it }, label = { Text("Voice") }, singleLine = true, modifier = Modifier.weight(1f))
-                            }
-                            Button(
-                                onClick = {
-                                    onSaveSettings(buildCurrentSettings())
-                                    onNotify("Voice settings saved")
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
-                            ) { Text("Save Voice Settings") }
                         }
                     }
 
