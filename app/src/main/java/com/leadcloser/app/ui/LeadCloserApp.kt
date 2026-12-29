@@ -2572,6 +2572,49 @@ private fun SettingsScreen(
         )
     }
 
+    fun startParallelVerify(target: AppSettings, modelsToCheck: List<ModelInfo>) {
+        if (modelsToCheck.isEmpty() || target.apiBaseUrl.isBlank()) return
+        verifyJob?.cancel()
+        val pKey = target.activeProfileKey()
+        verifyJob = scope.launch {
+            var checked = 0
+            var workingCount = 0
+            var stopped429 = false
+            val batches = modelsToCheck.chunked(4)
+            for (batch in batches) {
+                verifyProgress = "Checking ${checked + 1}..${(checked + batch.size).coerceAtMost(modelsToCheck.size)}/${modelsToCheck.size}..."
+                val results = batch.map { m ->
+                    async(Dispatchers.IO) {
+                        m to AiClient.verifyModelAccess(target, m.id)
+                    }
+                }.awaitAll()
+
+                for ((m, probe) in results) {
+                    checked++
+                    if (probe.status == ModelAccessStatus.WORKING) workingCount++
+                    LeadStore.updateModelAccessStatus(context, m.id, pKey, probe.status)
+                    if (probe.remoteQuota != null) {
+                        LeadStore.saveRemoteQuota(context, probe.remoteQuota)
+                        LeadStore.recordProfileUsage(context, pKey, 0, probe.remoteQuota)
+                    }
+                    if (probe.httpCode == 429) {
+                        stopped429 = true
+                    }
+                }
+                if (stopped429) {
+                    onNotify("Stopped early: HTTP 429 rate limit ($workingCount working found so far)")
+                    break
+                }
+                delay(350L)
+            }
+            verifyProgress = ""
+            verifyJob = null
+            if (!stopped429) {
+                onNotify("Checked all ${modelsToCheck.size} models: $workingCount working")
+            }
+        }
+    }
+
     fun runSyncModelsAndQuota(target: AppSettings) {
         if (target.apiBaseUrl.isBlank()) {
             onNotify("Enter API Base URL first")
