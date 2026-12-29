@@ -1792,7 +1792,7 @@ private fun ChatScreen(
                                 CircularProgressIndicator(color = ForestGreen, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                             } else {
                                 Icon(
-                                    imageVector = if (isRecordingMic) Icons.Outlined.Stop else Icons.Outlined.Mic,
+                                    imageVector = if (isRecordingMic) Icons.Outlined.Stop else Icons.Outlined.GraphicEq,
                                     contentDescription = "Cloud Mic",
                                     tint = if (isRecordingMic) Color.White else ForestGreen,
                                     modifier = Modifier.size(20.dp)
