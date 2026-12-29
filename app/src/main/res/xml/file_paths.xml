@@ -3,4 +3,7 @@
     <files-path
         name="media_library"
         path="media_library/" />
+    <files-path
+        name="voice_notes"
+        path="voice_notes/" />
 </paths>

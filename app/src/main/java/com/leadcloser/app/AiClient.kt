@@ -1,5 +1,6 @@
 package com.leadcloser.app
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -21,12 +22,109 @@ object AiClient {
         return trimmed.removeSuffix("/chat/completions").removeSuffix("/models").trimEnd('/')
     }
 
+    data class RouteCandidate(
+        val settings: AppSettings,
+        val profileKey: String,
+        val providerLabel: String,
+        val modelId: String
+    )
+
+    fun resolveRouteCandidates(context: Context, settings: AppSettings): List<RouteCandidate> {
+        val profiles = LeadStore.refreshProfiles(context)
+        val models = LeadStore.refreshModels(context)
+
+        val activeProvider = settings.detectedProvider.ifBlank {
+            ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey, models)
+        }
+
+        // Explicit manual model selected
+        if (settings.model.isNotBlank() && !settings.model.equals(AppSettings.AUTO_MODEL_ID, ignoreCase = true)) {
+            return listOf(
+                RouteCandidate(
+                    settings = settings,
+                    profileKey = settings.activeProfileKey(),
+                    providerLabel = activeProvider,
+                    modelId = settings.model
+                )
+            )
+        }
+
+        val candidates = mutableListOf<RouteCandidate>()
+        val seen = mutableSetOf<String>()
+
+        fun addCandidate(s: AppSettings, pKey: String, pLabel: String, modelId: String) {
+            if (s.apiBaseUrl.isBlank() || modelId.isBlank()) return
+            val sig = "$pKey|$modelId"
+            if (seen.add(sig)) {
+                candidates.add(RouteCandidate(s.copy(model = modelId), pKey, pLabel, modelId))
+            }
+        }
+
+        // 1. Prioritize verified WORKING models across active + saved profiles
+        val workingModels = models.filter { it.accessStatus == ModelAccessStatus.WORKING }
+        workingModels.forEach { m ->
+            val matchProfile = profiles.firstOrNull { it.id == m.profileKey || it.baseUrl.trimEnd('/').equals(m.profileKey, ignoreCase = true) }
+            when {
+                m.profileKey.isBlank() || m.profileKey == settings.activeProfileKey() ->
+                    addCandidate(settings, settings.activeProfileKey(), activeProvider, m.id)
+                matchProfile != null ->
+                    addCandidate(
+                        settings.copy(
+                            apiBaseUrl = matchProfile.baseUrl,
+                            apiKey = matchProfile.apiKey,
+                            detectedProvider = matchProfile.detectedCompany,
+                            activeProfileId = matchProfile.id
+                        ),
+                        matchProfile.id,
+                        matchProfile.detectedCompany,
+                        m.id
+                    )
+            }
+        }
+
+        // 2. Active profile's free / unknown models (skip CREDITS_REQUIRED & NO_ACCESS)
+        val activeKey = settings.activeProfileKey()
+        models
+            .filter {
+                (it.profileKey.isBlank() || it.profileKey == activeKey) &&
+                    it.accessStatus != ModelAccessStatus.CREDITS_REQUIRED &&
+                    it.accessStatus != ModelAccessStatus.NO_ACCESS
+            }
+            .take(5)
+            .forEach { m -> addCandidate(settings, activeKey, activeProvider, m.id) }
+
+        // 3. Fallback to any other saved profiles' first accessible models
+        profiles.forEach { p ->
+            if (p.baseUrl.isBlank()) return@forEach
+            val pSettings = settings.copy(
+                apiBaseUrl = p.baseUrl,
+                apiKey = p.apiKey,
+                detectedProvider = p.detectedCompany,
+                activeProfileId = p.id
+            )
+            models
+                .filter {
+                    it.profileKey == p.id &&
+                        it.accessStatus != ModelAccessStatus.CREDITS_REQUIRED &&
+                        it.accessStatus != ModelAccessStatus.NO_ACCESS
+                }
+                .take(2)
+                .forEach { m -> addCandidate(pSettings, p.id, p.detectedCompany, m.id) }
+        }
+
+        if (candidates.isEmpty() && settings.apiBaseUrl.isNotBlank()) {
+            addCandidate(settings, activeKey, activeProvider, AppSettings.DEFAULT_MODEL)
+        }
+        return candidates.take(6)
+    }
+
     suspend fun classifyAndDraft(
         settings: AppSettings,
         platform: String,
         sender: String,
         message: String,
-        recentHistory: List<String> = emptyList()
+        recentHistory: List<String> = emptyList(),
+        context: Context? = null
     ): AiClassificationResult = withContext(Dispatchers.IO) {
         val ownHandles = settings.parsedOwnHandles()
         val ownHandlesRule = if (ownHandles.isNotEmpty()) {
@@ -69,31 +167,75 @@ object AiClient {
             put(JSONObject().put("role", "user").put("content", userPrompt))
         }
 
-        val response = callChatCompletions(
-            settings = settings,
-            messages = messagesArray,
-            temperature = 0.3,
-            enableThinking = false // Background classification ALWAYS keeps thinking OFF.
-        )
-
-        if (response.error != null) {
-            return@withContext AiClassificationResult(
-                isClientLead = false,
-                summary = "",
-                replies = emptyList(),
-                usage = response.usage,
-                remoteQuota = response.remoteQuota,
-                error = response.error
+        val candidates = if (context != null) {
+            resolveRouteCandidates(context, settings)
+        } else {
+            listOf(
+                RouteCandidate(
+                    settings = settings,
+                    profileKey = settings.activeProfileKey(),
+                    providerLabel = settings.detectedProvider.ifBlank { ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey) },
+                    modelId = settings.model.takeUnless { it.equals(AppSettings.AUTO_MODEL_ID, ignoreCase = true) } ?: AppSettings.DEFAULT_MODEL
+                )
             )
         }
 
-        parseModelJson(response.content, settings.demoUrl, response.usage, response.remoteQuota)
+        var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No configured AI provider")
+        var usedModel = ""
+        var usedProvider = ""
+
+        for (candidate in candidates) {
+            val response = callChatCompletions(
+                settings = candidate.settings,
+                messages = messagesArray,
+                temperature = 0.3,
+                enableThinking = false
+            )
+            usedModel = candidate.modelId
+            usedProvider = candidate.providerLabel
+
+            if (context != null) {
+                LeadStore.recordProfileUsage(context, candidate.profileKey, response.usage.totalTokens, response.remoteQuota)
+                if (response.error == null) {
+                    LeadStore.updateModelAccessStatus(context, candidate.modelId, candidate.profileKey, ModelAccessStatus.WORKING)
+                } else {
+                    classifyStatusFromHttp(response.httpCode)?.let { st ->
+                        LeadStore.updateModelAccessStatus(context, candidate.modelId, candidate.profileKey, st)
+                    }
+                }
+            }
+
+            if (response.error == null) {
+                return@withContext parseModelJson(
+                    response.content,
+                    settings.demoUrl,
+                    response.usage,
+                    response.remoteQuota,
+                    usedModel,
+                    usedProvider
+                )
+            }
+            lastResponse = response
+            if (response.httpCode !in listOf(402, 403, 404, 429)) break
+        }
+
+        AiClassificationResult(
+            isClientLead = false,
+            summary = "",
+            replies = emptyList(),
+            usage = lastResponse.usage,
+            remoteQuota = lastResponse.remoteQuota,
+            usedModel = usedModel,
+            usedProvider = usedProvider,
+            error = lastResponse.error
+        )
     }
 
     suspend fun chat(
         settings: AppSettings,
         conversation: List<ChatMessage>,
-        enableThinking: Boolean
+        enableThinking: Boolean,
+        context: Context? = null
     ): AiChatResult = withContext(Dispatchers.IO) {
         val ownHandles = settings.parsedOwnHandles()
         val handleNote = if (ownHandles.isNotEmpty()) {
@@ -107,7 +249,6 @@ object AiClient {
 
         val systemPrompt = """
             You are LeadCloser AI, a sharp Hinglish freelance & sales closing assistant for an Indian web/bot development studio.
-            Current Model: ${settings.model}
             Demo link: ${settings.demoUrl}
             Think Mode: ${if (enableThinking) "ON" else "OFF"}
             $handleNote
@@ -122,13 +263,12 @@ object AiClient {
             - update_demo_url (value = new https:// URL)
             - add_own_handle (value = handle/name to add)
             - set_think_mode (value = "true" or "false")
-            - set_model (value = exact model id)
+            - set_model (value = exact model id or "auto")
             - set_quota (value = total quota integer tokens, e.g. "5000000")
             - reset_quota (value = "true")
             - set_reply_delay (value = seconds: "0", "15", "30", "60", or "120")
             - generate_photo (special schema: {"action":"generate_photo","prompt":"detailed English image prompt","style":"Boutique Product","aspect":"3:4"})
               Allowed styles: "Boutique Product", "Catalog", "Model Wear", "Promo Graphics". Allowed aspects: "3:4", "1:1".
-            When the user asks to create/generate a photo/image (in Hindi/Hinglish/English), always emit the generate_photo <APP_ACTION> tag with a rich English image prompt!
             Never include <APP_ACTION> unless the user asked to update a setting or generate a photo.
         """.trimIndent()
 
@@ -140,54 +280,142 @@ object AiClient {
             }
         }
 
-        val response = callChatCompletions(
-            settings = settings,
-            messages = messagesArray,
-            temperature = 0.5,
-            enableThinking = enableThinking
-        )
-
-        if (response.error != null) {
-            return@withContext AiChatResult(
-                content = "",
-                usage = response.usage,
-                remoteQuota = response.remoteQuota,
-                error = response.error
+        val candidates = if (context != null) {
+            resolveRouteCandidates(context, settings)
+        } else {
+            listOf(
+                RouteCandidate(
+                    settings = settings,
+                    profileKey = settings.activeProfileKey(),
+                    providerLabel = settings.detectedProvider.ifBlank { ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey) },
+                    modelId = settings.model.takeUnless { it.equals(AppSettings.AUTO_MODEL_ID, ignoreCase = true) } ?: AppSettings.DEFAULT_MODEL
+                )
             )
         }
 
-        val withoutThink = response.content.replace(THINK_TAG_REGEX, "").trim()
-        val parsedActions = mutableListOf<AppAction>()
-        APP_ACTION_REGEX.findAll(withoutThink).forEach { match ->
-            val rawJson = match.groupValues[1].trim()
-            runCatching {
-                val obj = JSONObject(rawJson)
-                val action = obj.optString("action").trim()
-                val value = obj.optString("value").trim()
-                val prompt = obj.optString("prompt").trim()
-                val style = obj.optString("style").trim()
-                val aspect = obj.optString("aspect").trim()
-                if (action.isNotEmpty()) {
-                    parsedActions.add(
-                        AppAction(
-                            action = action,
-                            value = value,
-                            prompt = prompt,
-                            style = style,
-                            aspect = aspect
-                        )
-                    )
+        var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No configured AI provider")
+        var usedModel = ""
+        var usedProvider = ""
+
+        for (candidate in candidates) {
+            val response = callChatCompletions(
+                settings = candidate.settings,
+                messages = messagesArray,
+                temperature = 0.5,
+                enableThinking = enableThinking
+            )
+            usedModel = candidate.modelId
+            usedProvider = candidate.providerLabel
+
+            if (context != null) {
+                LeadStore.recordProfileUsage(context, candidate.profileKey, response.usage.totalTokens, response.remoteQuota)
+                if (response.error == null) {
+                    LeadStore.updateModelAccessStatus(context, candidate.modelId, candidate.profileKey, ModelAccessStatus.WORKING)
+                } else {
+                    classifyStatusFromHttp(response.httpCode)?.let { st ->
+                        LeadStore.updateModelAccessStatus(context, candidate.modelId, candidate.profileKey, st)
+                    }
                 }
             }
+
+            if (response.error == null) {
+                val withoutThink = response.content.replace(THINK_TAG_REGEX, "").trim()
+                val parsedActions = mutableListOf<AppAction>()
+                APP_ACTION_REGEX.findAll(withoutThink).forEach { match ->
+                    val rawJson = match.groupValues[1].trim()
+                    runCatching {
+                        val obj = JSONObject(rawJson)
+                        val action = obj.optString("action").trim()
+                        val value = obj.optString("value").trim()
+                        val prompt = obj.optString("prompt").trim()
+                        val style = obj.optString("style").trim()
+                        val aspect = obj.optString("aspect").trim()
+                        if (action.isNotEmpty()) {
+                            parsedActions.add(AppAction(action, value, prompt, style, aspect))
+                        }
+                    }
+                }
+                val cleanReply = withoutThink.replace(APP_ACTION_REGEX, "").trim()
+                return@withContext AiChatResult(
+                    content = cleanReply,
+                    usage = response.usage,
+                    actions = parsedActions,
+                    remoteQuota = response.remoteQuota,
+                    usedModel = usedModel,
+                    usedProvider = usedProvider
+                )
+            }
+            lastResponse = response
+            if (response.httpCode !in listOf(402, 403, 404, 429)) break
         }
-        val cleanReply = withoutThink.replace(APP_ACTION_REGEX, "").trim()
 
         AiChatResult(
-            content = cleanReply,
-            usage = response.usage,
-            actions = parsedActions,
-            remoteQuota = response.remoteQuota
+            content = "",
+            usage = lastResponse.usage,
+            remoteQuota = lastResponse.remoteQuota,
+            usedModel = usedModel,
+            usedProvider = usedProvider,
+            error = lastResponse.error
         )
+    }
+
+    suspend fun verifyModelAccess(
+        settings: AppSettings,
+        modelId: String
+    ): Pair<ModelAccessStatus, RemoteQuotaSnapshot?> = withContext(Dispatchers.IO) {
+        val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
+        if (rootBase.isEmpty()) return@withContext ModelAccessStatus.ERROR to null
+
+        val payload = JSONObject().apply {
+            put("model", modelId)
+            put("max_tokens", 1)
+            put("temperature", 0)
+            put("enable_thinking", false)
+            put(
+                "messages",
+                JSONArray().put(JSONObject().put("role", "user").put("content", "hi"))
+            )
+        }
+
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("$rootBase/chat/completions").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8_000
+                readTimeout = 12_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                if (settings.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
+                }
+            }
+            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use {
+                it.write(payload.toString())
+                it.flush()
+            }
+            val code = connection.responseCode
+            val quota = extractQuotaFromHeaders(connection, "Headers")
+            val status = when {
+                code in 200..299 -> ModelAccessStatus.WORKING
+                code == 402 -> ModelAccessStatus.CREDITS_REQUIRED
+                code == 403 || code == 404 -> ModelAccessStatus.NO_ACCESS
+                code == 429 -> ModelAccessStatus.RATE_LIMITED
+                else -> ModelAccessStatus.ERROR
+            }
+            status to quota
+        } catch (_: Exception) {
+            ModelAccessStatus.ERROR to null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun classifyStatusFromHttp(code: Int): ModelAccessStatus? = when (code) {
+        402 -> ModelAccessStatus.CREDITS_REQUIRED
+        403, 404 -> ModelAccessStatus.NO_ACCESS
+        429 -> ModelAccessStatus.RATE_LIMITED
+        else -> null
     }
 
     suspend fun syncModelsAndQuota(settings: AppSettings): SyncResult = withContext(Dispatchers.IO) {
@@ -205,6 +433,7 @@ object AiClient {
         var headerQuota: RemoteQuotaSnapshot? = null
         val models = mutableListOf<ModelInfo>()
         var errorMsg: String? = null
+        val profileKey = settings.activeProfileKey()
 
         try {
             connection = (URL(modelsUrl).openConnection() as HttpURLConnection).apply {
@@ -222,9 +451,7 @@ object AiClient {
 
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.let {
-                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader ->
-                    reader.readText()
-                }
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
             }.orEmpty()
 
             if (code in 200..299) {
@@ -239,7 +466,7 @@ object AiClient {
                         .ifBlank { id.substringBefore("/", "") }
                         .trim()
                     val isFree = detectIfFreeModel(id, item)
-                    models.add(ModelInfo(id = id, owner = owner, isFree = isFree))
+                    models.add(ModelInfo(id = id, owner = owner, isFree = isFree, profileKey = profileKey))
                 }
             } else {
                 errorMsg = "Models HTTP $code: ${body.take(160)}"
@@ -274,7 +501,6 @@ object AiClient {
         val balanceQuota = fetchOptionalBalanceQuota(rootBase, settings.apiKey, detected)
         if (balanceQuota != null) return@withContext balanceQuota
 
-        // Fallback: probe /models headers safely with short timeout
         var connection: HttpURLConnection? = null
         try {
             connection = (URL("$rootBase/models").openConnection() as HttpURLConnection).apply {
@@ -321,8 +547,9 @@ object AiClient {
         val remainingTokens = headerLong("x-ratelimit-remaining-tokens")
         val limitTokens = headerLong("x-ratelimit-limit-tokens")
         val remainingRequests = headerLong("x-ratelimit-remaining-requests")
+        val limitRequests = headerLong("x-ratelimit-limit-requests")
 
-        if (remainingTokens == null && limitTokens == null && remainingRequests == null) {
+        if (remainingTokens == null && limitTokens == null && remainingRequests == null && limitRequests == null) {
             return null
         }
 
@@ -332,6 +559,7 @@ object AiClient {
             remainingTokens = remainingTokens,
             limitTokens = limitTokens,
             remainingRequests = remainingRequests,
+            limitRequests = limitRequests,
             balanceLabel = "",
             updatedAtMs = System.currentTimeMillis()
         )
@@ -360,9 +588,7 @@ object AiClient {
             val headerQuota = extractQuotaFromHeaders(connection, "OpenRouter")
             if (code !in 200..299) return headerQuota
 
-            val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use {
-                it.readText()
-            }
+            val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { it.readText() }
             val data = JSONObject(body).optJSONObject("data") ?: return headerQuota
             val limit = if (data.isNull("limit")) null else data.optDouble("limit", Double.NaN)
             val usage = data.optDouble("usage", Double.NaN)
@@ -383,6 +609,7 @@ object AiClient {
                 remainingTokens = headerQuota?.remainingTokens,
                 limitTokens = headerQuota?.limitTokens,
                 remainingRequests = headerQuota?.remainingRequests,
+                limitRequests = headerQuota?.limitRequests,
                 balanceLabel = label,
                 updatedAtMs = System.currentTimeMillis()
             )
@@ -405,6 +632,7 @@ object AiClient {
             remainingTokens = second.remainingTokens ?: first.remainingTokens,
             limitTokens = second.limitTokens ?: first.limitTokens,
             remainingRequests = second.remainingRequests ?: first.remainingRequests,
+            limitRequests = second.limitRequests ?: first.limitRequests,
             balanceLabel = second.balanceLabel.ifBlank { first.balanceLabel },
             updatedAtMs = System.currentTimeMillis()
         )
@@ -414,6 +642,7 @@ object AiClient {
         val content: String,
         val usage: TokenUsage,
         val remoteQuota: RemoteQuotaSnapshot? = null,
+        val httpCode: Int = 0,
         val error: String? = null
     )
 
@@ -425,14 +654,8 @@ object AiClient {
     ): RawCompletionResponse {
         val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
         if (rootBase.isEmpty()) {
-            return RawCompletionResponse(
-                content = "",
-                usage = TokenUsage(),
-                error = "API Base URL is empty. Configure it in Settings."
-            )
+            return RawCompletionResponse("", TokenUsage(), error = "API Base URL is empty. Configure it in Settings.")
         }
-
-        val endpoint = "$rootBase/chat/completions"
 
         val payload = JSONObject().apply {
             put("model", settings.model.ifBlank { AppSettings.DEFAULT_MODEL })
@@ -444,7 +667,7 @@ object AiClient {
         val promptChars = messages.toString().length
         var connection: HttpURLConnection? = null
         try {
-            connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            connection = (URL("$rootBase/chat/completions").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 15_000
                 readTimeout = 45_000
@@ -466,18 +689,11 @@ object AiClient {
 
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.let {
-                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader ->
-                    reader.readText()
-                }
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
             }.orEmpty()
 
             if (code !in 200..299) {
-                return RawCompletionResponse(
-                    content = "",
-                    usage = TokenUsage(),
-                    remoteQuota = headerQuota,
-                    error = "HTTP $code: ${body.take(200)}"
-                )
+                return RawCompletionResponse("", TokenUsage(), headerQuota, code, "HTTP $code: ${body.take(200)}")
             }
 
             val root = JSONObject(body)
@@ -496,20 +712,12 @@ object AiClient {
                 TokenUsage(promptTokens = prompt, completionTokens = completion, totalTokens = total)
             } else {
                 val estimatedTotal = ((promptChars + content.length) / 4).coerceAtLeast(1)
-                TokenUsage(
-                    promptTokens = promptChars / 4,
-                    completionTokens = content.length / 4,
-                    totalTokens = estimatedTotal
-                )
+                TokenUsage(promptChars / 4, content.length / 4, estimatedTotal)
             }
 
-            return RawCompletionResponse(content = content, usage = usage, remoteQuota = headerQuota)
+            return RawCompletionResponse(content, usage, headerQuota, code)
         } catch (e: Exception) {
-            return RawCompletionResponse(
-                content = "",
-                usage = TokenUsage(),
-                error = e.message ?: "Request failed"
-            )
+            return RawCompletionResponse("", TokenUsage(), error = e.message ?: "Request failed")
         } finally {
             connection?.disconnect()
         }
@@ -519,7 +727,9 @@ object AiClient {
         rawContent: String,
         demoUrl: String,
         usage: TokenUsage,
-        remoteQuota: RemoteQuotaSnapshot?
+        remoteQuota: RemoteQuotaSnapshot?,
+        usedModel: String,
+        usedProvider: String
     ): AiClassificationResult {
         val cleaned = rawContent
             .replace(THINK_TAG_REGEX, "")
@@ -532,14 +742,7 @@ object AiClient {
         val startIdx = cleaned.indexOf('{')
         val endIdx = cleaned.lastIndexOf('}')
         if (startIdx == -1 || endIdx <= startIdx) {
-            return AiClassificationResult(
-                isClientLead = false,
-                summary = "",
-                replies = emptyList(),
-                usage = usage,
-                remoteQuota = remoteQuota,
-                error = "Invalid JSON response from model"
-            )
+            return AiClassificationResult(false, "", emptyList(), usage, remoteQuota, usedModel, usedProvider, "Invalid JSON response from model")
         }
 
         val json = JSONObject(cleaned.substring(startIdx, endIdx + 1))
@@ -558,12 +761,6 @@ object AiClient {
             replies.add("Thanks for reaching out! Quick call pe discuss karein? Demo link: $demoUrl")
         }
 
-        return AiClassificationResult(
-            isClientLead = isLead,
-            summary = summary,
-            replies = replies.take(3),
-            usage = usage,
-            remoteQuota = remoteQuota
-        )
+        return AiClassificationResult(isLead, summary, replies.take(3), usage, remoteQuota, usedModel, usedProvider)
     }
 }

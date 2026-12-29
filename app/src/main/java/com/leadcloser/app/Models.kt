@@ -16,6 +16,25 @@ enum class LeadStatus(val label: String) {
     }
 }
 
+enum class ModelAccessStatus(val badge: String) {
+    UNKNOWN(""),
+    WORKING("Working"),
+    CREDITS_REQUIRED("Credits"),
+    NO_ACCESS("No Access"),
+    RATE_LIMITED("Rate Limit"),
+    ERROR("Error");
+
+    companion object {
+        fun fromName(value: String?): ModelAccessStatus =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) } ?: UNKNOWN
+    }
+}
+
+data class ProviderPreset(
+    val name: String,
+    val baseUrl: String
+)
+
 data class MediaAsset(
     val id: String,
     val prompt: String,
@@ -44,7 +63,9 @@ data class ProviderProfile(
 data class ModelInfo(
     val id: String,
     val owner: String = "",
-    val isFree: Boolean = false
+    val isFree: Boolean = false,
+    val accessStatus: ModelAccessStatus = ModelAccessStatus.UNKNOWN,
+    val profileKey: String = ""
 )
 
 data class AppAction(
@@ -61,14 +82,39 @@ data class RemoteQuotaSnapshot(
     val remainingTokens: Long? = null,
     val limitTokens: Long? = null,
     val remainingRequests: Long? = null,
+    val limitRequests: Long? = null,
     val balanceLabel: String = "",
     val updatedAtMs: Long = 0L
 )
 
+data class ProfileQuotaStats(
+    val profileKey: String,
+    val usedTokens: Long = 0L,
+    val todayUsedTokens: Long = 0L,
+    val lastUsageDate: String = "",
+    val totalRequests: Int = 0,
+    val remainingTokens: Long? = null,
+    val limitTokens: Long? = null,
+    val remainingRequests: Long? = null,
+    val limitRequests: Long? = null,
+    val balanceLabel: String = "",
+    val updatedAtMs: Long = 0L
+) {
+    fun hasRemoteLimit(): Boolean =
+        remainingTokens != null || remainingRequests != null || balanceLabel.isNotBlank()
+
+    fun smartPillLabel(): String = when {
+        balanceLabel.isNotBlank() -> balanceLabel
+        remainingTokens != null -> "${QuotaStats.formatCompact(remainingTokens)} left"
+        remainingRequests != null -> "${remainingRequests} rpm"
+        else -> "Used: ${QuotaStats.formatCompact(usedTokens)}"
+    }
+}
+
 data class AppSettings(
     val apiBaseUrl: String = "",
     val apiKey: String = "",
-    val model: String = DEFAULT_MODEL,
+    val model: String = AUTO_MODEL_ID,
     val demoUrl: String = DEFAULT_DEMO_URL,
     val ownHandles: String = "",
     val pricingInfo: String = "",
@@ -83,12 +129,21 @@ data class AppSettings(
     val hfToken: String = "",
     val cloudflareAccountId: String = "",
     val cloudflareApiToken: String = "",
-    val customImageModel: String = ""
+    val customImageModel: String = "",
+    val ttsBaseUrl: String = "",
+    val ttsApiKey: String = "",
+    val ttsModel: String = "tts-1",
+    val ttsVoice: String = "alloy"
 ) {
     fun parsedOwnHandles(): List<String> =
         ownHandles.split(",", "\n")
             .map { it.trim().removePrefix("@").trim() }
             .filter { it.isNotEmpty() }
+
+    fun activeProfileKey(): String =
+        activeProfileId.ifBlank {
+            apiBaseUrl.trim().trimEnd('/').lowercase(Locale.US).ifBlank { "default" }
+        }
 
     fun hasDedicatedImageProviderConfigured(): Boolean = when (imageProvider) {
         IMAGE_PROVIDER_HF -> hfToken.isNotBlank()
@@ -98,11 +153,23 @@ data class AppSettings(
     }
 
     companion object {
+        const val AUTO_MODEL_ID = "auto"
         const val DEFAULT_MODEL = "qwen/qwen4-35b-a3b-uncensored"
         const val DEFAULT_DEMO_URL = "https://meeras-boutique-demo.netlify.app/"
         const val IMAGE_PROVIDER_HF = "hf"
         const val IMAGE_PROVIDER_CLOUDFLARE = "cloudflare"
         const val IMAGE_PROVIDER_OPENAI = "openai"
+
+        val PROVIDER_PRESETS = listOf(
+            ProviderPreset("Dahl", "https://inference.dahl.global/v1"),
+            ProviderPreset("Inferway", "https://api.inferway.ai/v1"),
+            ProviderPreset("Malibu", "https://api.malibu.tech/v1"),
+            ProviderPreset("Groq", "https://api.groq.com/openai/v1"),
+            ProviderPreset("Cerebras", "https://api.cerebras.ai/v1"),
+            ProviderPreset("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+            ProviderPreset("Custom", "")
+        )
+
         val IMAGE_PROVIDERS = listOf(
             IMAGE_PROVIDER_HF to "Hugging Face",
             IMAGE_PROVIDER_CLOUDFLARE to "Cloudflare AI",
@@ -172,6 +239,8 @@ data class AiClassificationResult(
     val replies: List<String>,
     val usage: TokenUsage = TokenUsage(),
     val remoteQuota: RemoteQuotaSnapshot? = null,
+    val usedModel: String = "",
+    val usedProvider: String = "",
     val error: String? = null
 )
 
@@ -183,6 +252,9 @@ data class ChatMessage(
     val appliedActions: List<String> = emptyList(),
     val imagePath: String = "",
     val imageAssetId: String = "",
+    val audioPath: String = "",
+    val usedModel: String = "",
+    val usedProvider: String = "",
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -191,6 +263,8 @@ data class AiChatResult(
     val usage: TokenUsage = TokenUsage(),
     val actions: List<AppAction> = emptyList(),
     val remoteQuota: RemoteQuotaSnapshot? = null,
+    val usedModel: String = "",
+    val usedProvider: String = "",
     val error: String? = null
 )
 
@@ -211,31 +285,21 @@ object ProviderDetector {
         val key = apiKey.trim()
 
         when {
+            url.contains("dahl.global") -> return "Dahl"
             url.contains("inferway") -> return "Inferway"
-            url.contains("openrouter.ai") -> return "OpenRouter"
+            url.contains("malibu.tech") -> return "Malibu"
             url.contains("groq.com") -> return "Groq"
-            url.contains("generativelanguage.googleapis.com") || url.contains("gemini") -> return "Gemini"
-            url.contains("api.openai.com") -> return "OpenAI"
-            url.contains("anthropic.com") -> return "Anthropic"
-            url.contains("together.xyz") || url.contains("together.ai") -> return "Together"
-            url.contains("fireworks.ai") -> return "Fireworks"
-            url.contains("deepseek.com") -> return "DeepSeek"
-            url.contains("mistral.ai") -> return "Mistral"
             url.contains("cerebras.ai") -> return "Cerebras"
-            url.contains("nvidia.com") -> return "NVIDIA"
-            url.contains("huggingface.co") -> return "HuggingFace"
+            url.contains("generativelanguage.googleapis.com") || url.contains("gemini") -> return "Gemini"
+            url.contains("openrouter.ai") -> return "OpenRouter"
+            url.contains("api.openai.com") -> return "OpenAI"
             url.contains("ollama") || url.contains("localhost") || url.contains("127.0.0.1") -> return "Local"
         }
 
         when {
-            key.startsWith("sk-or-") -> return "OpenRouter"
             key.startsWith("gsk_") -> return "Groq"
             key.startsWith("AIza") -> return "Gemini"
-            key.startsWith("sk-ant-") -> return "Anthropic"
-            key.startsWith("fw_") -> return "Fireworks"
-            key.startsWith("nvapi-") -> return "NVIDIA"
-            key.startsWith("hf_") -> return "HuggingFace"
-            key.startsWith("sk-") && url.isEmpty() -> return "OpenAI"
+            key.startsWith("sk-or-") -> return "OpenRouter"
         }
 
         val topOwner = models
@@ -259,6 +323,7 @@ object ProviderDetector {
                 .substringBefore("/")
                 .substringBefore(":")
                 .removePrefix("api.")
+                .removePrefix("inference.")
                 .substringBefore(".")
             if (host.isNotBlank()) {
                 return host.replaceFirstChar {

@@ -51,7 +51,8 @@ object LeadPipeline {
             platform = platform,
             sender = cleanSender,
             message = cleanText,
-            recentHistory = recentHistory
+            recentHistory = recentHistory,
+            context = context
         )
 
         if (result.remoteQuota != null) {

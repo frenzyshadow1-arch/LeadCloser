@@ -39,6 +39,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Chat
@@ -53,17 +54,20 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PlaylistAddCheck
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Upload
@@ -118,11 +122,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -140,15 +149,20 @@ import com.leadcloser.app.LeadPipeline
 import com.leadcloser.app.LeadStatus
 import com.leadcloser.app.LeadStore
 import com.leadcloser.app.MediaAsset
+import com.leadcloser.app.ModelAccessStatus
 import com.leadcloser.app.ModelInfo
 import com.leadcloser.app.PendingDirectReply
 import com.leadcloser.app.PipelineOutcome
+import com.leadcloser.app.ProfileQuotaStats
 import com.leadcloser.app.ProviderDetector
 import com.leadcloser.app.ProviderProfile
 import com.leadcloser.app.QuotaStats
 import com.leadcloser.app.RemoteQuotaSnapshot
 import com.leadcloser.app.SupportedPlatforms
+import com.leadcloser.app.VoiceGenClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -187,6 +201,7 @@ fun LeadCloserApp() {
     val leads by LeadStore.leadsFlow.collectAsState()
     val quota by LeadStore.quotaFlow.collectAsState()
     val remoteQuota by LeadStore.remoteQuotaFlow.collectAsState()
+    val profileQuotas by LeadStore.profileQuotasFlow.collectAsState()
     val chatMessages by LeadStore.chatFlow.collectAsState()
     val profiles by LeadStore.profilesFlow.collectAsState()
     val syncedModels by LeadStore.modelsFlow.collectAsState()
@@ -205,6 +220,7 @@ fun LeadCloserApp() {
         LeadStore.refreshLeads(context)
         LeadStore.refreshQuota(context)
         LeadStore.refreshRemoteQuota(context)
+        LeadStore.refreshProfileQuotas(context)
         LeadStore.refreshChat(context)
         LeadStore.refreshProfiles(context)
         LeadStore.refreshModels(context)
@@ -218,6 +234,7 @@ fun LeadCloserApp() {
                 listenerEnabled = LeadNotificationListener.isPermissionEnabled(context)
                 LeadStore.refreshQuota(context)
                 LeadStore.refreshRemoteQuota(context)
+                LeadStore.refreshProfileQuotas(context)
                 LeadStore.refreshLeads(context)
                 LeadStore.refreshMedia(context)
             }
@@ -341,12 +358,15 @@ fun LeadCloserApp() {
         if (isProviderConfigured) ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey, syncedModels)
         else "Custom"
     }
+    val activeProfileQuota = profileQuotas[settings.activeProfileKey()]
     val quotaPillText = when {
+        activeProfileQuota != null -> activeProfileQuota.smartPillLabel()
         remoteQuota?.balanceLabel?.isNotBlank() == true -> remoteQuota!!.balanceLabel
         remoteQuota?.remainingTokens != null -> "${QuotaStats.formatCompact(remoteQuota!!.remainingTokens!!)} left"
-        else -> "${QuotaStats.formatCompact(quota.remainingTokens)} left"
+        remoteQuota?.remainingRequests != null -> "${remoteQuota!!.remainingRequests} rpm"
+        else -> "Used: ${QuotaStats.formatCompact(quota.usedTokens)}"
     }
-    val lowQuota = quota.isLowQuota && remoteQuota?.isAutoDetected != true
+    val lowQuota = quota.isLowQuota && activeProfileQuota?.hasRemoteLimit() != true && remoteQuota?.isAutoDetected != true
 
     Scaffold(
         containerColor = WarmIvory,
@@ -1036,12 +1056,22 @@ private fun ChatScreen(
     var isGeneratingPhoto by remember { mutableStateOf(false) }
     var modelMenuExpanded by remember { mutableStateOf(false) }
 
+    val playingAudioPath by VoiceGenClient.playingPathFlow.collectAsState()
+    var generatingVoiceForId by remember { mutableStateOf<String?>(null) }
+
     val pickerModels = remember(syncedModels, settings.model) {
-        val sorted = syncedModels.sortedWith(
-            compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) }
+        val autoItem = ModelInfo(
+            id = AppSettings.AUTO_MODEL_ID,
+            owner = "Smart",
+            isFree = true,
+            accessStatus = ModelAccessStatus.WORKING
         )
-        if (sorted.any { it.id == settings.model }) sorted
-        else listOf(ModelInfo(id = settings.model, owner = "", isFree = false)) + sorted
+        val sorted = syncedModels.sortedWith(
+            compareByDescending<ModelInfo> { it.accessStatus == ModelAccessStatus.WORKING }
+                .thenByDescending { it.isFree }
+                .thenBy { it.id.lowercase(Locale.US) }
+        )
+        listOf(autoItem) + sorted.filterNot { it.id == AppSettings.AUTO_MODEL_ID }
     }
 
     LaunchedEffect(messages.size) {
@@ -1073,7 +1103,8 @@ private fun ChatScreen(
             val result = AiClient.chat(
                 settings = activeSettings,
                 conversation = conversationSnapshot,
-                enableThinking = activeSettings.thinkMode
+                enableThinking = activeSettings.thinkMode,
+                context = context
             )
             if (result.remoteQuota != null) {
                 LeadStore.saveRemoteQuota(context, result.remoteQuota)
@@ -1098,7 +1129,9 @@ private fun ChatScreen(
                             if (applied.isNotEmpty()) "Done! Action applied." else "(Empty response)"
                         },
                         totalTokens = result.usage.totalTokens,
-                        appliedActions = applied
+                        appliedActions = applied,
+                        usedModel = result.usedModel,
+                        usedProvider = result.usedProvider
                     )
                 )
 
@@ -1330,9 +1363,34 @@ private fun ChatScreen(
                 items(messages, key = { it.id }) { msg ->
                     ChatBubble(
                         message = msg,
+                        isGeneratingVoice = generatingVoiceForId == msg.id,
+                        isPlayingAudio = msg.audioPath.isNotBlank() && playingAudioPath == msg.audioPath,
                         onCopy = { onCopy(msg.content) },
                         onShareImage = { onShareImage(msg.imagePath) },
-                        onViewLibrary = onViewLibrary
+                        onViewLibrary = onViewLibrary,
+                        onGenerateVoice = {
+                            if (generatingVoiceForId == null) {
+                                generatingVoiceForId = msg.id
+                                scope.launch {
+                                    VoiceGenClient.generateVoiceNote(context, msg.content, LeadStore.loadSettings(context))
+                                        .onSuccess { vr ->
+                                            LeadStore.attachAudioToMessage(context, msg.id, vr.filePath)
+                                            onNotify("Voice ready (${vr.source})")
+                                        }
+                                        .onFailure { err ->
+                                            onNotify("Voice failed: ${err.message}")
+                                        }
+                                    generatingVoiceForId = null
+                                }
+                            }
+                        },
+                        onTogglePlayAudio = {
+                            VoiceGenClient.togglePlay(msg.audioPath) { err -> onNotify(err) }
+                        },
+                        onShareAudio = {
+                            VoiceGenClient.shareAudio(context, msg.audioPath)
+                                .onFailure { err -> onNotify("Share audio failed: ${err.message}") }
+                        }
                     )
                 }
             }
@@ -1400,13 +1458,53 @@ private fun QuickActionChip(label: String, onClick: () -> Unit) {
     }
 }
 
+private fun formatBasicMarkdown(text: String): AnnotatedString = buildAnnotatedString {
+    val normalized = text
+        .replace(Regex("(?m)^\\s*[-*]\\s+"), "• ")
+    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`)")
+    var cursor = 0
+    tokenRegex.findAll(normalized).forEach { match ->
+        if (match.range.first > cursor) {
+            append(normalized.substring(cursor, match.range.first))
+        }
+        val token = match.value
+        when {
+            token.startsWith("**") && token.endsWith("**") && token.length > 4 -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(token.substring(2, token.length - 2))
+                }
+            }
+            token.startsWith("`") && token.endsWith("`") && token.length > 2 -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = SoftSand
+                    )
+                ) {
+                    append(token.substring(1, token.length - 1))
+                }
+            }
+            else -> append(token)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < normalized.length) {
+        append(normalized.substring(cursor))
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChatBubble(
     message: ChatMessage,
+    isGeneratingVoice: Boolean,
+    isPlayingAudio: Boolean,
     onCopy: () -> Unit,
     onShareImage: () -> Unit,
-    onViewLibrary: () -> Unit
+    onViewLibrary: () -> Unit,
+    onGenerateVoice: () -> Unit,
+    onTogglePlayAudio: () -> Unit,
+    onShareAudio: () -> Unit
 ) {
     val isUser = message.role == "user"
     Column(
@@ -1437,11 +1535,60 @@ private fun ChatBubble(
                     )
                     Spacer(Modifier.height(8.dp))
                 }
-                Text(
-                    text = message.content,
-                    color = if (isUser) Color.White else InkDark,
-                    fontSize = 14.sp
-                )
+                SelectionContainer {
+                    if (isUser) {
+                        Text(
+                            text = message.content,
+                            color = Color.White,
+                            fontSize = 14.sp
+                        )
+                    } else {
+                        Text(
+                            text = remember(message.content) { formatBasicMarkdown(message.content) },
+                            color = InkDark,
+                            fontSize = 14.sp
+                        )
+                    }
+                }
+                if (message.audioPath.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        color = ForestGreenSoft,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            IconButton(onClick = onTogglePlayAudio, modifier = Modifier.size(28.dp)) {
+                                Icon(
+                                    imageVector = if (isPlayingAudio) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
+                                    contentDescription = if (isPlayingAudio) "Stop" else "Play",
+                                    tint = ForestGreen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isPlayingAudio) "Playing voice..." else "Voice note ready",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = ForestGreen,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onShareAudio,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Share", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
                 if (message.imagePath.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1494,9 +1641,9 @@ private fun ChatBubble(
                     }
                 }
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            FlowRow(
+                verticalArrangement = Arrangement.Center,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.padding(top = 2.dp, start = 4.dp)
             ) {
                 TextButton(
@@ -1508,8 +1655,29 @@ private fun ChatBubble(
                     Spacer(Modifier.width(4.dp))
                     Text("Copy", fontSize = 11.sp)
                 }
+                TextButton(
+                    onClick = onGenerateVoice,
+                    enabled = !isGeneratingVoice,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.height(26.dp)
+                ) {
+                    if (isGeneratingVoice) {
+                        CircularProgressIndicator(strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
+                    } else {
+                        Icon(Icons.Outlined.GraphicEq, contentDescription = null, modifier = Modifier.size(13.dp))
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (isGeneratingVoice) "Making..." else "Voice", fontSize = 11.sp)
+                }
                 if (message.totalTokens > 0) {
-                    Text(text = "${message.totalTokens} tokens", fontSize = 11.sp, color = InkMuted)
+                    Text(text = "${message.totalTokens} tokens", fontSize = 11.sp, color = InkMuted, modifier = Modifier.padding(top = 5.dp))
+                }
+                if (message.usedProvider.isNotBlank() || message.usedModel.isNotBlank()) {
+                    val tag = listOfNotNull(
+                        message.usedProvider.takeIf { it.isNotBlank() },
+                        message.usedModel.substringAfterLast("/").take(14).takeIf { it.isNotBlank() }
+                    ).joinToString(" · ")
+                    Text(text = tag, fontSize = 10.sp, color = Bronze, modifier = Modifier.padding(top = 6.dp))
                 }
             }
         }
@@ -2023,6 +2191,13 @@ private fun SettingsScreen(
     var isSyncing by remember { mutableStateOf(false) }
     var isRefreshingQuota by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
+    var verifyJob by remember { mutableStateOf<Job?>(null) }
+    var verifyProgress by remember { mutableStateOf("") }
+
+    var ttsBaseUrl by remember(settings.ttsBaseUrl) { mutableStateOf(settings.ttsBaseUrl) }
+    var ttsApiKey by remember(settings.ttsApiKey) { mutableStateOf(settings.ttsApiKey) }
+    var ttsModel by remember(settings.ttsModel) { mutableStateOf(settings.ttsModel) }
+    var ttsVoice by remember(settings.ttsVoice) { mutableStateOf(settings.ttsVoice) }
 
     var showImportDialog by remember { mutableStateOf(false) }
     var importJsonText by remember { mutableStateOf("") }
@@ -2041,7 +2216,7 @@ private fun SettingsScreen(
         return settings.copy(
             apiBaseUrl = apiBaseUrl.trim(),
             apiKey = apiKey.trim(),
-            model = model.trim().ifEmpty { AppSettings.DEFAULT_MODEL },
+            model = model.trim().ifEmpty { AppSettings.AUTO_MODEL_ID },
             demoUrl = demoUrl.trim().ifEmpty { AppSettings.DEFAULT_DEMO_URL },
             ownHandles = ownHandles.trim(),
             pricingInfo = pricingInfo.trim(),
@@ -2054,7 +2229,11 @@ private fun SettingsScreen(
             hfToken = hfToken.trim(),
             cloudflareAccountId = cloudflareAccountId.trim(),
             cloudflareApiToken = cloudflareApiToken.trim(),
-            customImageModel = customImageModel.trim()
+            customImageModel = customImageModel.trim(),
+            ttsBaseUrl = ttsBaseUrl.trim(),
+            ttsApiKey = ttsApiKey.trim(),
+            ttsModel = ttsModel.trim().ifEmpty { "tts-1" },
+            ttsVoice = ttsVoice.trim().ifEmpty { "alloy" }
         )
     }
 
@@ -2070,10 +2249,11 @@ private fun SettingsScreen(
             val updated = target.copy(detectedProvider = result.detectedProvider)
             onSaveSettings(updated)
             if (result.models.isNotEmpty()) {
-                LeadStore.saveModels(context, result.models)
+                LeadStore.mergeModelsForProfile(context, updated.activeProfileKey(), result.models)
             }
             if (result.remoteQuota != null) {
                 LeadStore.saveRemoteQuota(context, result.remoteQuota)
+                LeadStore.recordProfileUsage(context, updated.activeProfileKey(), 0, result.remoteQuota)
             }
             val freeCount = result.models.count { it.isFree }
             when {
@@ -2256,11 +2436,33 @@ private fun SettingsScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AppSettings.PROVIDER_PRESETS.forEach { preset ->
+                                    val selected = preset.baseUrl.isNotEmpty() && apiBaseUrl.trim().trimEnd('/').equals(preset.baseUrl.trimEnd('/'), ignoreCase = true)
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            if (preset.baseUrl.isNotEmpty()) {
+                                                apiBaseUrl = preset.baseUrl
+                                                if (profileName.isBlank()) profileName = preset.name
+                                            }
+                                        },
+                                        label = { Text(preset.name, fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ForestGreen,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
+                            }
                             OutlinedTextField(
                                 value = apiBaseUrl,
                                 onValueChange = { apiBaseUrl = it },
                                 label = { Text("API Base URL") },
-                                placeholder = { Text("https://openrouter.ai/api/v1") },
+                                placeholder = { Text("https://inference.dahl.global/v1") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -2371,6 +2573,68 @@ private fun SettingsScreen(
                                         )
                                     }
                                 }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (verifyJob != null) {
+                                                verifyJob?.cancel()
+                                                verifyJob = null
+                                                verifyProgress = ""
+                                                onNotify("Verification cancelled")
+                                                return@OutlinedButton
+                                            }
+                                            val target = buildCurrentSettings()
+                                            if (target.apiBaseUrl.isBlank()) {
+                                                onNotify("Enter API Base URL first")
+                                                return@OutlinedButton
+                                            }
+                                            val toCheck = visibleModels.take(15)
+                                            val pKey = target.activeProfileKey()
+                                            verifyJob = scope.launch {
+                                                var workingCount = 0
+                                                toCheck.forEachIndexed { idx, m ->
+                                                    verifyProgress = "Checking ${idx + 1}/${toCheck.size}..."
+                                                    val (status, liveQuota) = AiClient.verifyModelAccess(target, m.id)
+                                                    if (status == ModelAccessStatus.WORKING) workingCount++
+                                                    LeadStore.updateModelAccessStatus(context, m.id, pKey, status)
+                                                    if (liveQuota != null) {
+                                                        LeadStore.saveRemoteQuota(context, liveQuota)
+                                                        LeadStore.recordProfileUsage(context, pKey, 0, liveQuota)
+                                                    }
+                                                    delay(400L)
+                                                }
+                                                verifyProgress = ""
+                                                verifyJob = null
+                                                onNotify("Verified ${toCheck.size} models: $workingCount working")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, Bronze)
+                                    ) {
+                                        Text(
+                                            text = if (verifyJob != null) "Cancel ($verifyProgress)" else "Verify Key Access",
+                                            fontSize = 12.sp,
+                                            color = InkDark
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            model = AppSettings.AUTO_MODEL_ID
+                                            onSaveSettings(buildCurrentSettings().copy(model = AppSettings.AUTO_MODEL_ID))
+                                            onNotify("Switched to Auto (Smart)")
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, ForestGreen)
+                                    ) {
+                                        Text("Auto", fontSize = 12.sp, color = ForestGreen)
+                                    }
+                                }
+
                                 visibleModels.take(30).forEach { m ->
                                     val selected = m.id == model
                                     Surface(
@@ -2389,8 +2653,20 @@ private fun SettingsScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
                                             Text(m.id, fontSize = 12.sp, color = InkDark, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                            if (m.isFree) {
+                                            if (m.accessStatus != ModelAccessStatus.UNKNOWN) {
                                                 Spacer(Modifier.width(6.dp))
+                                                val (bg, fg) = when (m.accessStatus) {
+                                                    ModelAccessStatus.WORKING -> SuccessGreenSoft to SuccessGreen
+                                                    ModelAccessStatus.CREDITS_REQUIRED -> BronzeSoft to Bronze
+                                                    ModelAccessStatus.RATE_LIMITED -> Color(0xFFFFF3E0) to Color(0xFFE65100)
+                                                    else -> Color(0xFFFBE9E7) to ErrorRed
+                                                }
+                                                Surface(color = bg, shape = RoundedCornerShape(4.dp)) {
+                                                    Text(m.accessStatus.badge, color = fg, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                                                }
+                                            }
+                                            if (m.isFree) {
+                                                Spacer(Modifier.width(4.dp))
                                                 Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(4.dp)) {
                                                     Text("FREE", color = SuccessGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                                                 }
@@ -2399,6 +2675,34 @@ private fun SettingsScreen(
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Cloud Voice (TTS) Card (optional; falls back to Android Device TTS)
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Cloud Voice (TTS) — Optional", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Text("Leave blank to reuse your main API or fall back to built-in Android TTS (0 tokens).", fontSize = 11.sp, color = InkMuted)
+                            OutlinedTextField(value = ttsBaseUrl, onValueChange = { ttsBaseUrl = it }, label = { Text("TTS Base URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = ttsApiKey, onValueChange = { ttsApiKey = it }, label = { Text("TTS API Key (optional)") }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(value = ttsModel, onValueChange = { ttsModel = it }, label = { Text("Model") }, singleLine = true, modifier = Modifier.weight(1f))
+                                OutlinedTextField(value = ttsVoice, onValueChange = { ttsVoice = it }, label = { Text("Voice") }, singleLine = true, modifier = Modifier.weight(1f))
+                            }
+                            Button(
+                                onClick = {
+                                    onSaveSettings(buildCurrentSettings())
+                                    onNotify("Voice settings saved")
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                            ) { Text("Save Voice Settings") }
                         }
                     }
 

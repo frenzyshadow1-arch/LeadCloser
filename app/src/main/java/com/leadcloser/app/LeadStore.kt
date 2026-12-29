@@ -22,6 +22,7 @@ object LeadStore {
     private const val KEY_PROFILES = "provider_profiles_json"
     private const val KEY_MODELS = "synced_models_json"
     private const val KEY_REMOTE_QUOTA = "remote_quota_json"
+    private const val KEY_PROFILE_QUOTAS = "profile_quotas_json"
     private const val KEY_MEDIA = "media_library_json"
 
     private const val KEY_API_BASE_URL = "api_base_url"
@@ -42,6 +43,10 @@ object LeadStore {
     private const val KEY_CF_ACCOUNT_ID = "cf_account_id"
     private const val KEY_CF_API_TOKEN = "cf_api_token"
     private const val KEY_CUSTOM_IMAGE_MODEL = "custom_image_model"
+    private const val KEY_TTS_BASE_URL = "tts_base_url"
+    private const val KEY_TTS_API_KEY = "tts_api_key"
+    private const val KEY_TTS_MODEL = "tts_model"
+    private const val KEY_TTS_VOICE = "tts_voice"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
     private const val KEY_USED_TOKENS = "quota_used"
@@ -55,8 +60,6 @@ object LeadStore {
     private const val MAX_CHAT_MESSAGES = 60
 
     private val lock = Any()
-
-    // In-memory only: NEVER serialize PendingIntent to JSON/SharedPreferences.
     private val pendingIntents = ConcurrentHashMap<String, PendingIntent>()
 
     private val _leadsFlow = MutableStateFlow<List<LeadItem>>(emptyList())
@@ -67,6 +70,9 @@ object LeadStore {
 
     private val _remoteQuotaFlow = MutableStateFlow<RemoteQuotaSnapshot?>(null)
     val remoteQuotaFlow: StateFlow<RemoteQuotaSnapshot?> = _remoteQuotaFlow.asStateFlow()
+
+    private val _profileQuotasFlow = MutableStateFlow<Map<String, ProfileQuotaStats>>(emptyMap())
+    val profileQuotasFlow: StateFlow<Map<String, ProfileQuotaStats>> = _profileQuotasFlow.asStateFlow()
 
     private val _chatFlow = MutableStateFlow<List<ChatMessage>>(emptyList())
     val chatFlow: StateFlow<List<ChatMessage>> = _chatFlow.asStateFlow()
@@ -116,8 +122,8 @@ object LeadStore {
         val settings = AppSettings(
             apiBaseUrl = baseUrl,
             apiKey = apiKey,
-            model = p.getString(KEY_MODEL, AppSettings.DEFAULT_MODEL)?.trim()
-                .takeUnless { it.isNullOrEmpty() } ?: AppSettings.DEFAULT_MODEL,
+            model = p.getString(KEY_MODEL, AppSettings.AUTO_MODEL_ID)?.trim()
+                .takeUnless { it.isNullOrEmpty() } ?: AppSettings.AUTO_MODEL_ID,
             demoUrl = p.getString(KEY_DEMO_URL, AppSettings.DEFAULT_DEMO_URL)?.trim()
                 .takeUnless { it.isNullOrEmpty() } ?: AppSettings.DEFAULT_DEMO_URL,
             ownHandles = p.getString(KEY_OWN_HANDLES, "")?.trim().orEmpty(),
@@ -134,7 +140,11 @@ object LeadStore {
             hfToken = p.getString(KEY_HF_TOKEN, "")?.trim().orEmpty(),
             cloudflareAccountId = p.getString(KEY_CF_ACCOUNT_ID, "")?.trim().orEmpty(),
             cloudflareApiToken = p.getString(KEY_CF_API_TOKEN, "")?.trim().orEmpty(),
-            customImageModel = p.getString(KEY_CUSTOM_IMAGE_MODEL, "")?.trim().orEmpty()
+            customImageModel = p.getString(KEY_CUSTOM_IMAGE_MODEL, "")?.trim().orEmpty(),
+            ttsBaseUrl = p.getString(KEY_TTS_BASE_URL, "")?.trim().orEmpty(),
+            ttsApiKey = p.getString(KEY_TTS_API_KEY, "")?.trim().orEmpty(),
+            ttsModel = p.getString(KEY_TTS_MODEL, "tts-1")?.trim().takeUnless { it.isNullOrEmpty() } ?: "tts-1",
+            ttsVoice = p.getString(KEY_TTS_VOICE, "alloy")?.trim().takeUnless { it.isNullOrEmpty() } ?: "alloy"
         )
         _settingsFlow.value = settings
         return settings
@@ -151,7 +161,7 @@ object LeadStore {
         val normalized = settings.copy(
             apiBaseUrl = settings.apiBaseUrl.trim(),
             apiKey = settings.apiKey.trim(),
-            model = settings.model.trim().ifEmpty { AppSettings.DEFAULT_MODEL },
+            model = settings.model.trim().ifEmpty { AppSettings.AUTO_MODEL_ID },
             demoUrl = settings.demoUrl.trim().ifEmpty { AppSettings.DEFAULT_DEMO_URL },
             ownHandles = settings.ownHandles.trim(),
             pricingInfo = settings.pricingInfo.trim(),
@@ -161,7 +171,11 @@ object LeadStore {
             hfToken = settings.hfToken.trim(),
             cloudflareAccountId = settings.cloudflareAccountId.trim(),
             cloudflareApiToken = settings.cloudflareApiToken.trim(),
-            customImageModel = settings.customImageModel.trim()
+            customImageModel = settings.customImageModel.trim(),
+            ttsBaseUrl = settings.ttsBaseUrl.trim(),
+            ttsApiKey = settings.ttsApiKey.trim(),
+            ttsModel = settings.ttsModel.trim().ifEmpty { "tts-1" },
+            ttsVoice = settings.ttsVoice.trim().ifEmpty { "alloy" }
         )
         prefs(context).edit()
             .putString(KEY_API_BASE_URL, normalized.apiBaseUrl)
@@ -182,9 +196,109 @@ object LeadStore {
             .putString(KEY_CF_ACCOUNT_ID, normalized.cloudflareAccountId)
             .putString(KEY_CF_API_TOKEN, normalized.cloudflareApiToken)
             .putString(KEY_CUSTOM_IMAGE_MODEL, normalized.customImageModel)
+            .putString(KEY_TTS_BASE_URL, normalized.ttsBaseUrl)
+            .putString(KEY_TTS_API_KEY, normalized.ttsApiKey)
+            .putString(KEY_TTS_MODEL, normalized.ttsModel)
+            .putString(KEY_TTS_VOICE, normalized.ttsVoice)
             .apply()
         _settingsFlow.value = normalized
         return normalized
+    }
+
+    // --- Per-Key / Per-Profile Quota Tracker ---
+    fun refreshProfileQuotas(context: Context): Map<String, ProfileQuotaStats> {
+        val loaded = synchronized(lock) { readProfileQuotasLocked(context) }
+        _profileQuotasFlow.value = loaded
+        return loaded
+    }
+
+    fun recordProfileUsage(
+        context: Context,
+        profileKey: String,
+        tokens: Int,
+        remoteQuota: RemoteQuotaSnapshot? = null
+    ) {
+        val key = profileKey.ifBlank { "default" }
+        val safeTokens = tokens.coerceAtLeast(0).toLong()
+        val updated = synchronized(lock) {
+            val map = readProfileQuotasLocked(context).toMutableMap()
+            val today = todayDateKey()
+            val cur = map[key] ?: ProfileQuotaStats(profileKey = key, lastUsageDate = today)
+            val newToday = if (cur.lastUsageDate == today) cur.todayUsedTokens + safeTokens else safeTokens
+            map[key] = cur.copy(
+                usedTokens = cur.usedTokens + safeTokens,
+                todayUsedTokens = newToday,
+                lastUsageDate = today,
+                totalRequests = cur.totalRequests + (if (safeTokens > 0 || remoteQuota != null) 1 else 0),
+                remainingTokens = remoteQuota?.remainingTokens ?: cur.remainingTokens,
+                limitTokens = remoteQuota?.limitTokens ?: cur.limitTokens,
+                remainingRequests = remoteQuota?.remainingRequests ?: cur.remainingRequests,
+                limitRequests = remoteQuota?.limitRequests ?: cur.limitRequests,
+                balanceLabel = remoteQuota?.balanceLabel?.takeIf { it.isNotBlank() } ?: cur.balanceLabel,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            writeProfileQuotasLocked(context, map)
+            map
+        }
+        _profileQuotasFlow.value = updated
+    }
+
+    fun resetProfileQuota(context: Context, profileKey: String) {
+        val key = profileKey.ifBlank { "default" }
+        val updated = synchronized(lock) {
+            val map = readProfileQuotasLocked(context).toMutableMap()
+            map[key] = ProfileQuotaStats(profileKey = key, lastUsageDate = todayDateKey())
+            writeProfileQuotasLocked(context, map)
+            map
+        }
+        _profileQuotasFlow.value = updated
+    }
+
+    private fun readProfileQuotasLocked(context: Context): Map<String, ProfileQuotaStats> {
+        val raw = prefs(context).getString(KEY_PROFILE_QUOTAS, "{}") ?: "{}"
+        val root = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+        val today = todayDateKey()
+        val map = mutableMapOf<String, ProfileQuotaStats>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val obj = root.optJSONObject(k) ?: continue
+            val lastDate = obj.optString("lastUsageDate", "")
+            val todayUsed = if (lastDate == today) obj.optLong("todayUsedTokens", 0L) else 0L
+            map[k] = ProfileQuotaStats(
+                profileKey = k,
+                usedTokens = obj.optLong("usedTokens", 0L),
+                todayUsedTokens = todayUsed,
+                lastUsageDate = today,
+                totalRequests = obj.optInt("totalRequests", 0),
+                remainingTokens = if (obj.has("remainingTokens")) obj.optLong("remainingTokens") else null,
+                limitTokens = if (obj.has("limitTokens")) obj.optLong("limitTokens") else null,
+                remainingRequests = if (obj.has("remainingRequests")) obj.optLong("remainingRequests") else null,
+                limitRequests = if (obj.has("limitRequests")) obj.optLong("limitRequests") else null,
+                balanceLabel = obj.optString("balanceLabel", ""),
+                updatedAtMs = obj.optLong("updatedAtMs", 0L)
+            )
+        }
+        return map
+    }
+
+    private fun writeProfileQuotasLocked(context: Context, map: Map<String, ProfileQuotaStats>) {
+        val root = JSONObject()
+        map.forEach { (k, s) ->
+            val obj = JSONObject()
+                .put("usedTokens", s.usedTokens)
+                .put("todayUsedTokens", s.todayUsedTokens)
+                .put("lastUsageDate", s.lastUsageDate)
+                .put("totalRequests", s.totalRequests)
+                .put("balanceLabel", s.balanceLabel)
+                .put("updatedAtMs", s.updatedAtMs)
+            s.remainingTokens?.let { obj.put("remainingTokens", it) }
+            s.limitTokens?.let { obj.put("limitTokens", it) }
+            s.remainingRequests?.let { obj.put("remainingRequests", it) }
+            s.limitRequests?.let { obj.put("limitRequests", it) }
+            root.put(k, obj)
+        }
+        prefs(context).edit().putString(KEY_PROFILE_QUOTAS, root.toString()).apply()
     }
 
     // --- Media Library ---
@@ -363,7 +477,7 @@ object LeadStore {
         prefs(context).edit().putString(KEY_PROFILES, arr.toString()).apply()
     }
 
-    // --- Synced Models ---
+    // --- Synced Models (verified WORKING first) ---
     fun refreshModels(context: Context): List<ModelInfo> {
         val loaded = synchronized(lock) { readModelsLocked(context) }
         _modelsFlow.value = loaded
@@ -371,23 +485,58 @@ object LeadStore {
     }
 
     fun saveModels(context: Context, models: List<ModelInfo>) {
-        val sorted = models.sortedWith(
-            compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) }
-        )
+        val sorted = sortModels(models)
         synchronized(lock) {
-            val arr = JSONArray()
-            sorted.forEach { m ->
-                arr.put(
-                    JSONObject()
-                        .put("id", m.id)
-                        .put("owner", m.owner)
-                        .put("isFree", m.isFree)
-                )
-            }
-            prefs(context).edit().putString(KEY_MODELS, arr.toString()).apply()
+            writeModelsLocked(context, sorted)
         }
         _modelsFlow.value = sorted
     }
+
+    fun mergeModelsForProfile(context: Context, profileKey: String, incoming: List<ModelInfo>) {
+        val sorted = synchronized(lock) {
+            val existing = readModelsLocked(context)
+            val prevStatusById = existing
+                .filter { it.profileKey == profileKey }
+                .associate { it.id to it.accessStatus }
+            val otherProfileModels = existing.filter { it.profileKey != profileKey && it.profileKey.isNotBlank() }
+            val updatedForProfile = incoming.map { m ->
+                m.copy(
+                    profileKey = profileKey,
+                    accessStatus = prevStatusById[m.id] ?: m.accessStatus
+                )
+            }
+            val merged = sortModels(updatedForProfile + otherProfileModels)
+            writeModelsLocked(context, merged)
+            merged
+        }
+        _modelsFlow.value = sorted
+    }
+
+    fun updateModelAccessStatus(
+        context: Context,
+        modelId: String,
+        profileKey: String,
+        status: ModelAccessStatus
+    ) {
+        val updated = synchronized(lock) {
+            val current = readModelsLocked(context).map { m ->
+                if (m.id == modelId && (m.profileKey == profileKey || m.profileKey.isBlank())) {
+                    m.copy(accessStatus = status, profileKey = profileKey)
+                } else m
+            }
+            val sorted = sortModels(current)
+            writeModelsLocked(context, sorted)
+            sorted
+        }
+        _modelsFlow.value = updated
+    }
+
+    private fun sortModels(models: List<ModelInfo>): List<ModelInfo> =
+        models.sortedWith(
+            compareByDescending<ModelInfo> { it.accessStatus == ModelAccessStatus.WORKING }
+                .thenByDescending { it.isFree }
+                .thenBy { it.id.lowercase(Locale.US) }
+        )
 
     private fun readModelsLocked(context: Context): List<ModelInfo> {
         val raw = prefs(context).getString(KEY_MODELS, "[]") ?: "[]"
@@ -401,13 +550,28 @@ object LeadStore {
                 ModelInfo(
                     id = id,
                     owner = obj.optString("owner"),
-                    isFree = obj.optBoolean("isFree", false)
+                    isFree = obj.optBoolean("isFree", false),
+                    accessStatus = ModelAccessStatus.fromName(obj.optString("accessStatus")),
+                    profileKey = obj.optString("profileKey", "")
                 )
             )
         }
-        return list.sortedWith(
-            compareByDescending<ModelInfo> { it.isFree }.thenBy { it.id.lowercase(Locale.US) }
-        )
+        return sortModels(list)
+    }
+
+    private fun writeModelsLocked(context: Context, models: List<ModelInfo>) {
+        val arr = JSONArray()
+        models.forEach { m ->
+            arr.put(
+                JSONObject()
+                    .put("id", m.id)
+                    .put("owner", m.owner)
+                    .put("isFree", m.isFree)
+                    .put("accessStatus", m.accessStatus.name)
+                    .put("profileKey", m.profileKey)
+            )
+        }
+        prefs(context).edit().putString(KEY_MODELS, arr.toString()).apply()
     }
 
     // --- Remote Auto-Detected Quota ---
@@ -428,6 +592,7 @@ object LeadStore {
             snapshot.remainingTokens?.let { obj.put("remainingTokens", it) }
             snapshot.limitTokens?.let { obj.put("limitTokens", it) }
             snapshot.remainingRequests?.let { obj.put("remainingRequests", it) }
+            snapshot.limitRequests?.let { obj.put("limitRequests", it) }
             prefs(context).edit().putString(KEY_REMOTE_QUOTA, obj.toString()).apply()
         }
         _remoteQuotaFlow.value = snapshot
@@ -450,6 +615,7 @@ object LeadStore {
             remainingTokens = if (obj.has("remainingTokens")) obj.optLong("remainingTokens") else null,
             limitTokens = if (obj.has("limitTokens")) obj.optLong("limitTokens") else null,
             remainingRequests = if (obj.has("remainingRequests")) obj.optLong("remainingRequests") else null,
+            limitRequests = if (obj.has("limitRequests")) obj.optLong("limitRequests") else null,
             balanceLabel = obj.optString("balanceLabel"),
             updatedAtMs = obj.optLong("updatedAtMs", 0L)
         )
@@ -467,11 +633,7 @@ object LeadStore {
         val updated = synchronized(lock) {
             val current = readQuotaLocked(context)
             val today = todayDateKey()
-            val newToday = if (current.lastUsageDate == today) {
-                current.todayUsedTokens + safeTokens
-            } else {
-                safeTokens
-            }
+            val newToday = if (current.lastUsageDate == today) current.todayUsedTokens + safeTokens else safeTokens
             val next = current.copy(
                 usedTokens = current.usedTokens + safeTokens,
                 todayUsedTokens = newToday,
@@ -647,11 +809,20 @@ object LeadStore {
         val updated = synchronized(lock) {
             val current = readChatLocked(context).toMutableList()
             current.add(message)
-            val trimmed = if (current.size > MAX_CHAT_MESSAGES) {
-                current.takeLast(MAX_CHAT_MESSAGES)
-            } else current
+            val trimmed = if (current.size > MAX_CHAT_MESSAGES) current.takeLast(MAX_CHAT_MESSAGES) else current
             writeChatLocked(context, trimmed)
             trimmed
+        }
+        _chatFlow.value = updated
+    }
+
+    fun attachAudioToMessage(context: Context, messageId: String, audioPath: String) {
+        val updated = synchronized(lock) {
+            val current = readChatLocked(context).map { msg ->
+                if (msg.id == messageId) msg.copy(audioPath = audioPath) else msg
+            }
+            writeChatLocked(context, current)
+            current
         }
         _chatFlow.value = updated
     }
@@ -717,9 +888,7 @@ object LeadStore {
                 if (msg.isNotEmpty()) history.add(msg)
             }
             val latestMessage = obj.optString("message")
-            val finalHistory = if (history.isEmpty() && latestMessage.isNotBlank()) {
-                listOf(latestMessage)
-            } else history
+            val finalHistory = if (history.isEmpty() && latestMessage.isNotBlank()) listOf(latestMessage) else history
 
             list.add(
                 LeadItem(
@@ -783,6 +952,9 @@ object LeadStore {
                     appliedActions = actions,
                     imagePath = obj.optString("imagePath", ""),
                     imageAssetId = obj.optString("imageAssetId", ""),
+                    audioPath = obj.optString("audioPath", ""),
+                    usedModel = obj.optString("usedModel", ""),
+                    usedProvider = obj.optString("usedProvider", ""),
                     timestampMs = obj.optLong("timestampMs", 0L)
                 )
             )
@@ -803,6 +975,9 @@ object LeadStore {
                 .put("appliedActions", actionsArr)
                 .put("imagePath", msg.imagePath)
                 .put("imageAssetId", msg.imageAssetId)
+                .put("audioPath", msg.audioPath)
+                .put("usedModel", msg.usedModel)
+                .put("usedProvider", msg.usedProvider)
                 .put("timestampMs", msg.timestampMs)
             arr.put(obj)
         }
