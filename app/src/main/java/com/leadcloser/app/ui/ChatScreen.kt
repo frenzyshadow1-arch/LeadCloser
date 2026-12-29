@@ -232,7 +232,7 @@ internal fun ChatScreen(
         onDispose {
             speechHelper.cancelAndDestroy()
             if (isRecordingCloud) {
-                CloudMicRecorder.cancel()
+                CloudMicRecorder.stopSilently()
             }
         }
     }
@@ -384,7 +384,7 @@ internal fun ChatScreen(
                     ChatRepository.showBanner("No audio captured", BannerType.WARNING)
                     return@launch
                 }
-                val res = CloudMicRecorder.transcribeAudio(wav, settings)
+                val res = CloudMicRecorder.transcribe(context, wav, settings)
                 isTranscribingCloud = false
                 res.onSuccess { text ->
                     val base = draft.trim()
@@ -1014,7 +1014,7 @@ internal fun ChatScreen(
                                 onClick = {
                                     if (isListeningOnDevice) speechHelper.cancelAndDestroy()
                                     if (isRecordingCloud) {
-                                        CloudMicRecorder.cancel()
+                                        CloudMicRecorder.stopSilently()
                                         isRecordingCloud = false
                                     }
                                 },
