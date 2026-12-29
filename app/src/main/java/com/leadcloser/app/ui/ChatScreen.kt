@@ -65,6 +65,8 @@ import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -911,25 +913,25 @@ internal fun ChatScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    // + Button (40dp circle)
+                    // + Button (34dp circle)
                     Box {
                         Surface(
                             onClick = { showAttachMenu = true },
                             shape = CircleShape,
                             color = WarmIvory,
                             border = BorderStroke(1.dp, HairlineBorder),
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     Icons.Outlined.Add,
                                     contentDescription = "Tools and attach",
                                     tint = ForestGreen,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -1044,7 +1046,7 @@ internal fun ChatScreen(
                                 onClick = { handleMicTap() },
                                 shape = CircleShape,
                                 color = ErrorRed,
-                                modifier = Modifier.size(40.dp).alpha(pulseAlpha)
+                                modifier = Modifier.size(34.dp).alpha(pulseAlpha)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(Icons.Outlined.GraphicEq, contentDescription = "Stop listening", tint = Color.White, modifier = Modifier.size(20.dp))
@@ -1058,7 +1060,7 @@ internal fun ChatScreen(
                             color = WarmIvory,
                             border = BorderStroke(1.dp, HairlineBorder),
                             enabled = !isTranscribingCloud,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 if (isTranscribingCloud) {
@@ -1076,7 +1078,7 @@ internal fun ChatScreen(
                             onClick = { ChatRepository.stopGeneration(context) },
                             shape = RoundedCornerShape(10.dp),
                             color = ErrorRed,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(Icons.Outlined.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(20.dp))
@@ -1088,7 +1090,7 @@ internal fun ChatScreen(
                             onClick = { if (canSend) triggerSend() },
                             shape = CircleShape,
                             color = if (canSend) ForestGreen else ForestGreen.copy(alpha = 0.35f),
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -1792,6 +1794,8 @@ internal fun DemoPreviewDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
         containerColor = WarmIvory,
         title = {
             Row(
