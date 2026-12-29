@@ -6,4 +6,7 @@
     <files-path
         name="voice_notes"
         path="voice_notes/" />
+    <files-path
+        name="demo_sites"
+        path="demo_sites/" />
 </paths>

@@ -147,8 +147,15 @@ import com.leadcloser.app.AiClient
 import com.leadcloser.app.AppAction
 import com.leadcloser.app.AppSettings
 import com.leadcloser.app.ChatMessage
+import com.leadcloser.app.DemoHtmlTools
 import com.leadcloser.app.DirectReplyManager
 import com.leadcloser.app.ImageGenClient
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.ui.viewinterop.AndroidView
+import org.json.JSONObject
 import com.leadcloser.app.LeadItem
 import com.leadcloser.app.LeadNotificationListener
 import com.leadcloser.app.LeadPipeline
@@ -1195,6 +1202,7 @@ private fun ChatScreen(
         val docText = attachedFileText
         val useDeepResearch = deepResearchMode
         val usePlanMode = planMode
+        val useDemoHtmlMode = demoHtmlMode
 
         attachedImageBase64 = null
         attachedImageLabel = ""
@@ -1214,6 +1222,7 @@ private fun ChatScreen(
                 enableThinking = activeSettings.thinkMode,
                 deepResearch = useDeepResearch,
                 planMode = usePlanMode,
+                demoHtmlMode = useDemoHtmlMode,
                 attachedImageBase64 = imgB64,
                 attachedFileText = docText,
                 context = context
@@ -1502,10 +1511,23 @@ private fun ChatScreen(
                         onShareAudio = {
                             VoiceGenClient.shareAudio(context, msg.audioPath)
                                 .onFailure { err -> onNotify("Share audio failed: ${err.message}") }
-                        }
+                        },
+                        onPreviewHtml = { html -> previewHtml = html }
                     )
                 }
             }
+        }
+
+        previewHtml?.let { htmlToPreview ->
+            DemoPreviewDialog(
+                html = htmlToPreview,
+                onDismiss = { previewHtml = null },
+                onAutoFix = { issueSummary ->
+                    previewHtml = null
+                    sendMessage("Fix these issues in the demo HTML and output the updated complete <!DOCTYPE html>:\n$issueSummary")
+                },
+                onNotify = onNotify
+            )
         }
 
         // Rounded Pill Input Bar + Left '+' Upload/Mode Button + Circular Send Button
@@ -1605,6 +1627,15 @@ private fun ChatScreen(
                                 onClick = {
                                     plusMenuExpanded = false
                                     chatFileLauncher.launch("text/*")
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.Link, contentDescription = null, tint = ForestGreen) },
+                                text = { Text(if (demoHtmlMode) "Turn Off Demo Website" else "Demo Website (HTML)", fontSize = 13.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    demoHtmlMode = !demoHtmlMode
+                                    onNotify(if (demoHtmlMode) "Demo Website Mode ON" else "Demo Website Mode OFF")
                                 }
                             )
                             DropdownMenuItem(
@@ -1742,9 +1773,18 @@ private fun ChatBubble(
     onViewLibrary: () -> Unit,
     onGenerateVoice: () -> Unit,
     onTogglePlayAudio: () -> Unit,
-    onShareAudio: () -> Unit
+    onShareAudio: () -> Unit,
+    onPreviewHtml: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isUser = message.role == "user"
+    val extractedHtml = remember(message.content, isUser) {
+        if (isUser) null else DemoHtmlTools.extractHtmlFromMessage(message.content)
+    }
+    val auditReport = remember(extractedHtml) {
+        extractedHtml?.let { DemoHtmlTools.auditHtml(it) }
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
@@ -1762,6 +1802,63 @@ private fun ChatBubble(
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
+                if (extractedHtml != null && auditReport != null) {
+                    val scoreBg = if (auditReport.score >= 80) SuccessGreenSoft else BronzeSoft
+                    val scoreFg = if (auditReport.score >= 80) SuccessGreen else Bronze
+                    Surface(
+                        color = WarmIvory,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BronzeDividerColor),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Demo Website (.html)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = ForestGreen)
+                                Surface(color = scoreBg, shape = RoundedCornerShape(999.dp)) {
+                                    Text(
+                                        text = "Score ${auditReport.score}/100",
+                                        color = scoreFg,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Button(
+                                    onClick = { onPreviewHtml(extractedHtml) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) { Text("Preview", fontSize = 11.sp) }
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            DemoHtmlTools.saveToDownloads(context, extractedHtml)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    border = BorderStroke(1.dp, Bronze),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) { Text("Save", fontSize = 11.sp, color = InkDark) }
+                                OutlinedButton(
+                                    onClick = { DemoHtmlTools.shareHtml(context, extractedHtml) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    border = BorderStroke(1.dp, HairlineBorder),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) { Text("Share", fontSize = 11.sp, color = InkDark) }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
                 if (message.imagePath.isNotBlank()) {
                     LocalFileImage(
                         filePath = message.imagePath,
@@ -3525,4 +3622,202 @@ private fun EmptyStateCard(title: String, subtitle: String) {
             }
         }
     }
+}
+)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DemoPreviewDialog(
+    html: String,
+    onDismiss: () -> Unit,
+    onAutoFix: (String) -> Unit,
+    onNotify: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val audit = remember(html) { DemoHtmlTools.auditHtml(html) }
+
+    var showCode by remember { mutableStateOf(false) }
+    var jsErrors by remember { mutableStateOf<List<String>>(emptyList()) }
+    var layoutStatus by remember { mutableStateOf("Inspecting...") }
+
+    val allIssues = remember(audit, jsErrors, layoutStatus) {
+        buildList {
+            addAll(audit.issues)
+            jsErrors.forEach { add("JS Error: $it") }
+            if (layoutStatus.startsWith("Overflow")) add(layoutStatus)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = WarmIvory,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Demo Preview", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
+                Surface(
+                    color = if (audit.score >= 80 && allIssues.isEmpty()) SuccessGreenSoft else BronzeSoft,
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = "${audit.score}/100",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (audit.score >= 80 && allIssues.isEmpty()) SuccessGreen else Bronze,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = !showCode,
+                        onClick = { showCode = false },
+                        label = { Text("Preview", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = showCode,
+                        onClick = { showCode = true },
+                        label = { Text("Code", fontSize = 11.sp) }
+                    )
+                    Text(
+                        text = layoutStatus,
+                        fontSize = 10.sp,
+                        color = InkMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically).padding(start = 4.dp)
+                    )
+                }
+
+                if (showCode) {
+                    Surface(
+                        color = CardSurface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, HairlineBorder),
+                        modifier = Modifier.fillMaxWidth().height(320.dp)
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = html,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = InkDark,
+                                modifier = Modifier.verticalScroll(rememberScrollState()).padding(8.dp)
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, HairlineBorder),
+                        modifier = Modifier.fillMaxWidth().height(320.dp)
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.allowFileAccess = false
+                                    settings.domStorageEnabled = true
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                                            if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                                jsErrors = (jsErrors + msg.message().take(80)).distinct().take(3)
+                                            }
+                                            return true
+                                        }
+                                    }
+                                    webViewClient = object : WebViewClient() {
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            view?.evaluateJavascript(DemoHtmlTools.WEBVIEW_INSPECT_JS) { raw ->
+                                                val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\") ?: return@evaluateJavascript
+                                                runCatching {
+                                                    val obj = JSONObject(cleaned)
+                                                    val overflow = obj.optBoolean("overflow", false)
+                                                    val brokenImgs = obj.optInt("brokenImgs", 0)
+                                                    layoutStatus = when {
+                                                        overflow -> "Overflow detected"
+                                                        brokenImgs > 0 -> "$brokenImgs broken img"
+                                                        else -> "Mobile OK"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    loadDataWithBaseURL("https://demo.local/", html, "text/html", "UTF-8", null)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                if (allIssues.isNotEmpty()) {
+                    Surface(
+                        color = BronzeSoft,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Audit Findings (${allIssues.size}):", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = InkDark)
+                            allIssues.take(3).forEach { issue ->
+                                Text("• $issue", fontSize = 10.sp, color = InkMuted)
+                            }
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                DemoHtmlTools.saveToDownloads(context, html)
+                                    .onSuccess { path -> onNotify("Saved: $path") }
+                                    .onFailure { err -> onNotify("Save failed: ${err.message}") }
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(32.dp)
+                    ) { Text("Save", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            DemoHtmlTools.shareHtml(context, html)
+                                .onFailure { onNotify("Share failed: ${it.message}") }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(32.dp)
+                    ) { Text("Share", fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            DemoHtmlTools.openInBrowser(context, html)
+                                .onFailure { onNotify("No browser app found") }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(32.dp)
+                    ) { Text("Browser", fontSize = 11.sp) }
+                }
+            }
+        },
+        confirmButton = {
+            if (allIssues.isNotEmpty()) {
+                Button(
+                    onClick = { onAutoFix(allIssues.joinToString("\n") { "- $it" }) },
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                ) { Text("Auto-Fix", fontSize = 12.sp) }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
 }

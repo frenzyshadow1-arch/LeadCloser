@@ -247,6 +247,7 @@ object AiClient {
         enableThinking: Boolean,
         deepResearch: Boolean = false,
         planMode: Boolean = false,
+        demoHtmlMode: Boolean = false,
         attachedImageBase64: String? = null,
         attachedImageMime: String = "image/jpeg",
         attachedFileText: String? = null,
@@ -261,6 +262,17 @@ object AiClient {
         } else {
             "Pricing info not yet configured in Settings."
         }
+
+        val demoHtmlRule = if (demoHtmlMode) {
+            """
+            DEMO HTML MODE IS ON:
+            Build a complete, modern, mobile-responsive single-file demo website in ONE ```html ... ``` code block (include inline CSS and minimal JS).
+            Requirements:
+            - Clean luxury aesthetic (mobile-first, smooth spacing, attractive cards, hero section, product/service grid, pricing/offers, and WhatsApp CTA button).
+            - Output the FULL runnable HTML starting with <!DOCTYPE html> inside ```html ... ``` with zero placeholders or "// add more here".
+            - Keep explanations to 1-2 short Hinglish lines outside the code block.
+            """.trimIndent()
+        } else ""
 
         val planRule = if (planMode) {
             """
@@ -281,6 +293,7 @@ object AiClient {
             Demo link: ${settings.demoUrl}
             $handleNote
             $pricingNote
+            $demoHtmlRule
             $planRule
             $researchRule
             Help draft polite, persuasive Hinglish replies, handle price objections, write follow-ups, and close deals concisely.
@@ -299,6 +312,7 @@ object AiClient {
             - set_reply_delay (value = seconds: "0", "10", "15", "30", "60", or "120")
             - send_reply (special schema: {"action":"send_reply","sender":"client name or LATEST","value":"reply text","delay_seconds":"10"})
               When the user asks to send/reply directly to a client notification (e.g. "10 second me reply kar do" or "Rahul ko reply bhejo"), emit send_reply!
+            - fetch_reference_url (value = https:// URL to analyze layout/colors for a demo website)
             - generate_photo (special schema: {"action":"generate_photo","prompt":"detailed English image prompt","style":"Boutique Product","aspect":"3:4"})
               Allowed styles: "Boutique Product", "Catalog", "Model Wear", "Promo Graphics". Allowed aspects: "3:4", "1:1".
             Never include <APP_ACTION> unless the user asked to update a setting, send a reply, or generate a photo.
