@@ -990,8 +990,8 @@ object AiClient {
                         .ifBlank { id.substringBefore("/", "") }
                         .trim()
                     val isFree = detectIfFreeModel(id, item)
-                    val ctxLen = obj.optInt("context_length", obj.optInt("context_window", 128_000)).coerceAtLeast(2_048)
-                    val maxOut = obj.optInt("max_output_tokens", obj.optInt("max_completion_tokens", 4_096)).coerceAtLeast(256)
+                    val ctxLen = item.optInt("context_length", item.optInt("context_window", 128_000)).coerceAtLeast(2_048)
+                    val maxOut = item.optInt("max_output_tokens", item.optInt("max_completion_tokens", 4_096)).coerceAtLeast(256)
                     models.add(
                         ModelInfo(
                             id = id,

@@ -1449,15 +1449,19 @@ private fun LibraryScreen(
         }
 
         if (savedDemos.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Saved Demos (${savedDemos.size})",
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
-                color = ForestGreen,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-            )
-            savedDemos.take(15).forEach { demo ->
+            item(key = "saved_demos_header") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "Saved Demos (${savedDemos.size})",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = ForestGreen,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            items(savedDemos.take(15), key = { "demo_${it.id}" }) { demo ->
                 Card(
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = CardSurface),

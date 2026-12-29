@@ -668,8 +668,8 @@ object LeadStore {
                     .put("isFree", m.isFree)
                     .put("accessStatus", m.accessStatus.name)
                     .put("profileKey", m.profileKey)
-                    put("contextLength", m.contextLength)
-                    put("maxOutputTokens", m.maxOutputTokens)
+                    .put("contextLength", m.contextLength)
+                    .put("maxOutputTokens", m.maxOutputTokens)
             )
         }
         prefs(context).edit().putString(KEY_MODELS, arr.toString()).apply()

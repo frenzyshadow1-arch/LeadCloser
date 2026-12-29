@@ -236,16 +236,25 @@ object VoiceGenClient {
     }
 
     /**
-     * Optional Cloud TTS (ONLY used when settings.useCloudTts is explicitly enabled in Settings).
+     * Default Cloud Hindi Voice generator (cached per messageId in cacheDir/voice_notes/).
+     * Android native TextToSpeech is used ONLY when settings.useOfflineTtsFallback is enabled.
      */
     suspend fun generateCloudVoiceFile(
         context: Context,
         text: String,
-        settings: AppSettings
+        settings: AppSettings,
+        cacheKey: String = ""
     ): Result<VoiceResult> = withContext(Dispatchers.IO) {
         val cleanText = sanitizeForTts(text)
         if (cleanText.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Text is empty"))
+        }
+
+        if (cacheKey.isNotBlank()) {
+            val cached = File(context.cacheDir, "$VOICE_DIR_NAME/msg_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp3")
+            if (cached.exists() && cached.length() >= 256L) {
+                return@withContext Result.success(VoiceResult(filePath = cached.absolutePath, source = "Cloud Hindi Voice"))
+            }
         }
 
         val cloudBase = settings.ttsBaseUrl.ifBlank { settings.apiBaseUrl }
