@@ -39,6 +39,8 @@ object AiClient {
         val detail: String = ""
     )
 
+    private val autoRotateIndex = java.util.concurrent.atomic.AtomicInteger(0)
+
     fun resolveRouteCandidates(context: Context, settings: AppSettings): List<RouteCandidate> {
         val profiles = LeadStore.refreshProfiles(context)
         val models = LeadStore.refreshModels(context)
@@ -48,7 +50,7 @@ object AiClient {
         }
         val activeKey = settings.activeProfileKey()
 
-        // Explicit manual model selected
+        // Explicit manual model selected — always honor it
         if (settings.model.isNotBlank() && !settings.model.equals(AppSettings.AUTO_MODEL_ID, ignoreCase = true)) {
             return listOf(
                 RouteCandidate(
@@ -71,7 +73,7 @@ object AiClient {
             }
         }
 
-        // 1. STRICTLY prefer verified WORKING models on the ACTIVE key first (never rely on ":free" labels!)
+        // 1. STRICTLY verified WORKING models on the ACTIVE key first
         models
             .filter {
                 it.accessStatus == ModelAccessStatus.WORKING &&
@@ -103,23 +105,16 @@ object AiClient {
                 }
             }
 
-        // 3. Only if NO verified WORKING models exist yet, try up to 3 UNKNOWN models on active key
+        // Never blindly pick the first/unchecked model in Auto mode.
         if (candidates.isEmpty()) {
-            models
-                .filter {
-                    (it.profileKey == activeKey || it.profileKey.isBlank()) &&
-                        it.accessStatus == ModelAccessStatus.UNKNOWN
-                }
-                .take(3)
-                .forEach { m -> addCandidate(settings, activeKey, activeProvider, m.id) }
+            return emptyList()
         }
 
-        // 4. Last fallback if model list is empty
-        if (candidates.isEmpty() && settings.apiBaseUrl.isNotBlank()) {
-            addCandidate(settings, activeKey, activeProvider, AppSettings.DEFAULT_MODEL)
-        }
-
-        return candidates.take(4)
+        // Rotate start index across verified WORKING models so traffic spreads evenly & shifts on failure
+        val size = candidates.size
+        val start = Math.floorMod(autoRotateIndex.getAndIncrement(), size)
+        val rotated = (0 until size).map { i -> candidates[(start + i) % size] }
+        return rotated
     }
 
     suspend fun classifyAndDraft(
@@ -182,7 +177,11 @@ object AiClient {
             )
         }
 
-        var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No configured AI provider")
+        var lastResponse = RawCompletionResponse(
+            "",
+            TokenUsage(),
+            error = "No verified working model found. Tap 'Verify Key Access' in Settings → AI & Models or select a model manually."
+        )
         var usedModel = ""
         var usedProvider = ""
         var hit429OnProfile: String? = null
@@ -337,7 +336,11 @@ object AiClient {
             )
         }
 
-        var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No configured AI provider")
+        var lastResponse = RawCompletionResponse(
+            "",
+            TokenUsage(),
+            error = "No verified working model found. Tap 'Verify Key Access' in Settings → AI & Models or select a model manually."
+        )
         var usedModel = ""
         var usedProvider = ""
         var hit429OnProfile: String? = null
