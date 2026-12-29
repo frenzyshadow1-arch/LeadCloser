@@ -116,7 +116,10 @@ import androidx.core.content.ContextCompat
 import com.leadcloser.app.AppAction
 import com.leadcloser.app.AppSettings
 import com.leadcloser.app.BannerMessage
+import com.leadcloser.app.AiClient
 import com.leadcloser.app.BannerType
+import com.leadcloser.app.ChatMode
+import com.leadcloser.app.QuotaStats
 import com.leadcloser.app.ChatMessage
 import com.leadcloser.app.ChatRepository
 import com.leadcloser.app.CloudMicRecorder
@@ -166,15 +169,11 @@ internal fun ChatScreen(
     val playingAudioPath by VoiceGenClient.playingPathFlow.collectAsState()
 
     var showModelMenu by remember { mutableStateOf(false) }
-    var showThinkMenu by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var showErrorDetails by remember { mutableStateOf<String?>(null) }
     var showTemplateDialog by remember { mutableStateOf(false) }
     var previewHtml by remember { mutableStateOf<String?>(null) }
-
-    var deepResearch by remember { mutableStateOf(false) }
-    var planMode by remember { mutableStateOf(false) }
-    var demoHtmlMode by remember { mutableStateOf(false) }
+    var chatMode by remember(settings.chatMode) { mutableStateOf(settings.chatMode) }
 
     var attachedImageBase64 by remember { mutableStateOf<String?>(null) }
     var attachedImageLabel by remember { mutableStateOf("") }
@@ -331,6 +330,10 @@ internal fun ChatScreen(
     } else {
         settings.model.substringAfterLast("/").take(18)
     }
+    val activeModelInfo = sortedModels.firstOrNull { it.id == settings.model } ?: sortedModels.firstOrNull()
+    val modelContextLimit = activeModelInfo?.contextLength ?: 128_000
+    val estimatedContextTokens = remember(messages) { AiClient.estimateContextTokens(messages) }
+    val contextMeterText = "${QuotaStats.formatCompact(estimatedContextTokens.toLong())} / ${QuotaStats.formatCompact(modelContextLimit.toLong())}" 
 
     LaunchedEffect(messages.size, isGenerating) {
         if (messages.isNotEmpty()) {
@@ -355,12 +358,14 @@ internal fun ChatScreen(
             attachedFileLabel = ""
         }
 
+        val useResearch = chatMode == ChatMode.RESEARCH
+        val useThink = chatMode == ChatMode.THINK
         ChatRepository.sendPrompt(
             context = context,
             promptText = text,
-            deepResearch = deepResearch,
-            planMode = planMode,
-            demoHtmlMode = demoHtmlMode,
+            deepResearch = useResearch,
+            planMode = useThink,
+            demoHtmlMode = false,
             attachedImageBase64 = imgB64,
             attachedImageLabel = imgLbl,
             attachedFileText = fText,
@@ -458,7 +463,6 @@ internal fun ChatScreen(
                         Surface(
                             onClick = {
                                 showTemplateDialog = false
-                                demoHtmlMode = true
                                 onDraftChange(prompt)
                             },
                             shape = RoundedCornerShape(10.dp),
@@ -490,7 +494,6 @@ internal fun ChatScreen(
             onAutoFix = { issues ->
                 val html = previewHtml!!
                 previewHtml = null
-                demoHtmlMode = true
                 triggerSend(
                     "Fix these issues in the HTML demo website and return the complete updated single-file HTML:\n$issues\n\n```html\n${html.take(14000)}\n```"
                 )
@@ -608,79 +611,69 @@ internal fun ChatScreen(
                         }
                     }
 
-                    IconButton(
-                        onClick = {
-                            if (isGenerating) ChatRepository.stopGeneration(context)
-                            onClear()
-                        },
-                        modifier = Modifier.size(34.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            Icons.Outlined.DeleteOutline,
-                            contentDescription = "Clear chat",
-                            tint = InkMuted,
-                            modifier = Modifier.size(19.dp)
-                        )
+                        Surface(
+                            color = WarmIvory,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, HairlineBorder)
+                        ) {
+                            Text(
+                                text = contextMeterText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = InkMuted,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = {
+                                if (isGenerating) ChatRepository.stopGeneration(context)
+                                onClear()
+                            },
+                            color = ForestGreenSoft,
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = "Fresh Chat",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ForestGreen,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
 
-                // Row 2: Compact Horizontal Scrollable Mode Row
+                // Row 2: Strictly 3 clean modes — Instant, Think, Research
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(start = 12.dp, end = 12.dp, bottom = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box {
-                        val thinkActive = settings.thinkLevel != ThinkLevel.OFF
+                    ChatMode.entries.forEach { mode ->
                         ModeTogglePill(
-                            label = "Think: ${settings.thinkLevel.label}",
-                            selected = thinkActive,
-                            showDropdownArrow = true,
-                            onClick = { showThinkMenu = true }
-                        )
-                        DropdownMenu(
-                            expanded = showThinkMenu,
-                            onDismissRequest = { showThinkMenu = false }
-                        ) {
-                            ThinkLevel.entries.forEach { lvl ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = "Think: ${lvl.label}",
-                                            fontSize = 12.sp,
-                                            fontWeight = if (settings.thinkLevel == lvl) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (settings.thinkLevel == lvl) ForestGreen else InkDark
-                                        )
-                                    },
-                                    onClick = {
-                                        showThinkMenu = false
-                                        onSelectThinkLevel(lvl)
-                                    }
+                            label = mode.label,
+                            selected = chatMode == mode,
+                            onClick = {
+                                chatMode = mode
+                                val level = when (mode) {
+                                    ChatMode.INSTANT -> ThinkLevel.OFF
+                                    ChatMode.THINK -> ThinkLevel.HIGH
+                                    ChatMode.RESEARCH -> ThinkLevel.MED
+                                }
+                                onSelectThinkLevel(level)
+                                LeadStore.saveSettings(
+                                    context,
+                                    settings.copy(chatMode = mode, thinkLevel = level, thinkMode = level != ThinkLevel.OFF)
                                 )
                             }
-                        }
+                        )
                     }
-
-                    ModeTogglePill(
-                        label = "Deep Research",
-                        selected = deepResearch,
-                        onClick = { deepResearch = !deepResearch }
-                    )
-
-                    ModeTogglePill(
-                        label = "Demo HTML",
-                        selected = demoHtmlMode,
-                        onClick = { demoHtmlMode = !demoHtmlMode }
-                    )
-
-                    ModeTogglePill(
-                        label = "Plan",
-                        selected = planMode,
-                        onClick = { planMode = !planMode }
-                    )
                 }
 
                 HorizontalDivider(color = HairlineBorder)
@@ -790,30 +783,7 @@ internal fun ChatScreen(
                                 VoiceGenClient.togglePlay(msg.audioPath) { err ->
                                     ChatRepository.showBanner(err, BannerType.ERROR)
                                 }
-                            } else if (settings.useCloudTts) {
-                                scope.launch {
-                                    val res = VoiceGenClient.generateCloudVoiceFile(context, msg.content, settings)
-                                    res.onSuccess { vr ->
-                                        LeadStore.updateChatMessage(context, msg.id, persist = true) {
-                                            it.copy(audioPath = vr.filePath)
-                                        }
-                                        VoiceGenClient.togglePlay(vr.filePath)
-                                    }.onFailure { err ->
-                                        ChatRepository.showBanner(
-                                            "Cloud TTS unavailable (${err.message?.take(32)}) — using device voice",
-                                            BannerType.WARNING
-                                        )
-                                        VoiceGenClient.toggleSpeakMessage(
-                                            context = context,
-                                            messageId = msg.id,
-                                            rawText = msg.content,
-                                            settings = settings,
-                                            onNotice = { n -> ChatRepository.showBanner(n, BannerType.WARNING) },
-                                            onError = { e -> ChatRepository.showBanner(e, BannerType.ERROR) }
-                                        )
-                                    }
-                                }
-                            } else {
+                            } else if (settings.useOfflineTtsFallback) {
                                 VoiceGenClient.toggleSpeakMessage(
                                     context = context,
                                     messageId = msg.id,
@@ -822,6 +792,26 @@ internal fun ChatScreen(
                                     onNotice = { n -> ChatRepository.showBanner(n, BannerType.WARNING) },
                                     onError = { e -> ChatRepository.showBanner(e, BannerType.ERROR) }
                                 )
+                            } else {
+                                scope.launch {
+                                    val res = VoiceGenClient.generateCloudVoiceFile(
+                                        context = context,
+                                        text = msg.content,
+                                        settings = settings,
+                                        cacheKey = msg.id
+                                    )
+                                    res.onSuccess { vr ->
+                                        LeadStore.updateChatMessage(context, msg.id, persist = true) {
+                                            it.copy(audioPath = vr.filePath)
+                                        }
+                                        VoiceGenClient.togglePlay(vr.filePath)
+                                    }.onFailure { err ->
+                                        ChatRepository.showBanner(
+                                            "Cloud voice unavailable (${err.message?.take(28)})",
+                                            BannerType.WARNING
+                                        )
+                                    }
+                                }
                             }
                         },
                         onRetry = { failedPrompt ->
@@ -840,6 +830,8 @@ internal fun ChatScreen(
                             DemoHtmlTools.shareHtml(context, html)
                                 .onFailure { e -> ChatRepository.showBanner("Share failed: ${e.message?.take(40)}", BannerType.ERROR) }
                         },
+                        onEditHtml = { onDraftChange("Edit this demo website: ") },
+                        onContinueCutOff = { ChatRepository.continueCutOffMessage(context, msg.id) },
                         onShareImage = onShareImage,
                         onViewLibrary = onViewLibrary
                     )
@@ -973,7 +965,7 @@ internal fun ChatScreen(
                         onValueChange = onDraftChange,
                         placeholder = {
                             Text(
-                                text = if (demoHtmlMode) "Describe demo website..." else "Ask AI...",
+                                text = "Ask AI...",
                                 fontSize = 13.sp,
                                 color = InkMuted,
                                 maxLines = 1,
@@ -1276,6 +1268,8 @@ private fun ChatBubble(
     onPreviewHtml: (String) -> Unit,
     onSaveHtml: (String) -> Unit,
     onShareHtml: (String) -> Unit,
+    onEditHtml: () -> Unit = {},
+    onContinueCutOff: () -> Unit = {},
     onShareImage: (String) -> Unit,
     onViewLibrary: () -> Unit
 ) {
@@ -1368,7 +1362,8 @@ private fun ChatBubble(
                         onCopyHtml = { onCopy(extractedHtml) },
                         onSaveHtml = { onSaveHtml(extractedHtml) },
                         onPreview = { onPreviewHtml(extractedHtml) },
-                        onShareHtml = { onShareHtml(extractedHtml) }
+                        onShareHtml = { onShareHtml(extractedHtml) },
+                        onEditHtml = onEditHtml
                     )
                 } else if (message.content.isNotBlank()) {
                     SelectionContainer {
@@ -1518,6 +1513,17 @@ private fun ChatBubble(
                     }
                 }
 
+                if (!isUser && message.isCutOff && !message.isStreaming) {
+                    Button(
+                        onClick = onContinueCutOff,
+                        colors = ButtonDefaults.buttonColors(containerColor = Bronze),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("Continue", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
                 // Persistent failed message state with Retry & Copy
                 if (message.errorText.isNotBlank()) {
                     Surface(
@@ -1628,7 +1634,8 @@ private fun DemoArtifactCard(
     onCopyHtml: () -> Unit,
     onSaveHtml: () -> Unit,
     onPreview: () -> Unit,
-    onShareHtml: () -> Unit
+    onShareHtml: () -> Unit,
+    onEditHtml: () -> Unit = {}
 ) {
     val audit = remember(html) { DemoHtmlTools.auditHtml(html) }
     val scoreBg = if (audit.score >= 80) SuccessGreenSoft else BronzeSoft
@@ -1689,7 +1696,12 @@ private fun DemoArtifactCard(
                     onClick = onShareHtml,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     modifier = Modifier.weight(1f).height(30.dp)
-                ) { Text("Share", fontSize = 10.sp, maxLines = 1) }
+                ) { Text("Share .html", fontSize = 10.sp, maxLines = 1) }
+                OutlinedButton(
+                    onClick = onEditHtml,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.weight(1f).height(30.dp)
+                ) { Text("Edit This", fontSize = 10.sp, maxLines = 1) }
             }
         }
     }
@@ -1732,7 +1744,7 @@ private fun formatBasicMarkdown(text: String): AnnotatedString = buildAnnotatedS
 }
 
 @Composable
-private fun DemoPreviewDialog(
+internal fun DemoPreviewDialog(
     html: String,
     onDismiss: () -> Unit,
     onAutoFix: (String) -> Unit,
@@ -1743,6 +1755,8 @@ private fun DemoPreviewDialog(
     val audit = remember(html) { DemoHtmlTools.auditHtml(html) }
 
     var showCode by remember { mutableStateOf(false) }
+    var isMobileViewport by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var jsErrors by remember { mutableStateOf<List<String>>(emptyList()) }
     var layoutStatus by remember { mutableStateOf("Inspecting...") }
 
@@ -1794,6 +1808,13 @@ private fun DemoPreviewDialog(
                         onClick = { showCode = true },
                         label = { Text("Code", fontSize = 11.sp) }
                     )
+                    if (!showCode) {
+                        FilterChip(
+                            selected = isMobileViewport,
+                            onClick = { isMobileViewport = !isMobileViewport },
+                            label = { Text(if (isMobileViewport) "Mobile" else "Desktop", fontSize = 11.sp) }
+                        )
+                    }
                     Text(
                         text = layoutStatus,
                         fontSize = 10.sp,
@@ -1828,6 +1849,7 @@ private fun DemoPreviewDialog(
                         AndroidView(
                             factory = { ctx ->
                                 WebView(ctx).apply {
+                                    webViewRef = this
                                     settings.javaScriptEnabled = true
                                     settings.allowFileAccess = false
                                     settings.domStorageEnabled = true
@@ -1889,25 +1911,36 @@ private fun DemoPreviewDialog(
                                     .onFailure { err -> onNotify("Save failed: ${err.message}") }
                             }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                         modifier = Modifier.weight(1f).height(32.dp)
-                    ) { Text("Save", fontSize = 11.sp) }
+                    ) { Text("Save", fontSize = 10.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            val wv = webViewRef
+                            if (wv == null || wv.width <= 0 || wv.height <= 0) {
+                                onNotify("Preview still loading")
+                            } else {
+                                runCatching {
+                                    val w = wv.width.coerceAtMost(1080)
+                                    val h = wv.height.coerceAtMost(1920)
+                                    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                                    val canvas = android.graphics.Canvas(bmp)
+                                    wv.draw(canvas)
+                                    DemoHtmlTools.shareScreenshot(context, bmp).getOrThrow()
+                                }.onFailure { onNotify("Screenshot failed") }
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                        modifier = Modifier.weight(1f).height(32.dp)
+                    ) { Text("Screenshot", fontSize = 10.sp, maxLines = 1) }
                     OutlinedButton(
                         onClick = {
                             DemoHtmlTools.shareHtml(context, html)
                                 .onFailure { onNotify("Share failed: ${it.message}") }
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                         modifier = Modifier.weight(1f).height(32.dp)
-                    ) { Text("Share", fontSize = 11.sp) }
-                    OutlinedButton(
-                        onClick = {
-                            DemoHtmlTools.openInBrowser(context, html)
-                                .onFailure { onNotify("No browser app found") }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.weight(1f).height(32.dp)
-                    ) { Text("Browser", fontSize = 11.sp) }
+                    ) { Text(".html", fontSize = 10.sp) }
                 }
             }
         },

@@ -49,8 +49,10 @@ object LeadStore {
     private const val KEY_TTS_MODEL = "tts_model"
     private const val KEY_TTS_VOICE = "tts_voice"
     private const val KEY_THINK_LEVEL = "think_level"
+    private const val KEY_CHAT_MODE = "chat_mode"
     private const val KEY_USE_CLOUD_MIC = "use_cloud_mic"
     private const val KEY_USE_CLOUD_TTS = "use_cloud_tts"
+    private const val KEY_USE_OFFLINE_TTS_FALLBACK = "use_offline_tts_fallback"
     private const val KEY_TTS_LANGUAGE = "tts_language"
     private const val KEY_TTS_SPEED = "tts_speed"
     private const val KEY_SEARCH_PROVIDER_URL = "search_provider_url"
@@ -158,7 +160,8 @@ object LeadStore {
             ttsVoice = p.getString(KEY_TTS_VOICE, "alloy")?.trim().takeUnless { it.isNullOrEmpty() } ?: "alloy",
             thinkLevel = ThinkLevel.fromName(p.getString(KEY_THINK_LEVEL, if (p.getBoolean(KEY_THINK_MODE, false)) ThinkLevel.LOW.name else ThinkLevel.OFF.name)),
             useCloudMic = p.getBoolean(KEY_USE_CLOUD_MIC, false),
-            useCloudTts = p.getBoolean(KEY_USE_CLOUD_TTS, false),
+            useCloudTts = p.getBoolean(KEY_USE_CLOUD_TTS, true),
+            useOfflineTtsFallback = p.getBoolean(KEY_USE_OFFLINE_TTS_FALLBACK, false),
             ttsLanguage = p.getString(KEY_TTS_LANGUAGE, "hi-IN")?.trim().takeUnless { it.isNullOrEmpty() } ?: "hi-IN",
             ttsSpeed = p.getFloat(KEY_TTS_SPEED, 1.0f).coerceIn(0.85f, 1.2f),
             searchProviderUrl = p.getString(KEY_SEARCH_PROVIDER_URL, "")?.trim().orEmpty(),
@@ -646,7 +649,9 @@ object LeadStore {
                     owner = obj.optString("owner"),
                     isFree = obj.optBoolean("isFree", false),
                     accessStatus = ModelAccessStatus.fromName(obj.optString("accessStatus")),
-                    profileKey = obj.optString("profileKey", "")
+                    profileKey = obj.optString("profileKey", ""),
+                    contextLength = obj.optInt("contextLength", 128_000),
+                    maxOutputTokens = obj.optInt("maxOutputTokens", 4_096)
                 )
             )
         }
@@ -663,6 +668,8 @@ object LeadStore {
                     .put("isFree", m.isFree)
                     .put("accessStatus", m.accessStatus.name)
                     .put("profileKey", m.profileKey)
+                    put("contextLength", m.contextLength)
+                    put("maxOutputTokens", m.maxOutputTokens)
             )
         }
         prefs(context).edit().putString(KEY_MODELS, arr.toString()).apply()

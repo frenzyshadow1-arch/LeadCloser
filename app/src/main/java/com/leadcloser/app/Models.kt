@@ -109,8 +109,22 @@ data class ModelInfo(
     val owner: String = "",
     val isFree: Boolean = false,
     val accessStatus: ModelAccessStatus = ModelAccessStatus.UNKNOWN,
-    val profileKey: String = ""
+    val profileKey: String = "",
+    val contextLength: Int = 128_000,
+    val maxOutputTokens: Int = 4_096
 )
+
+enum class ChatMode(val label: String) {
+    INSTANT("Instant"),
+    THINK("Think"),
+    RESEARCH("Research");
+
+    companion object {
+        fun fromName(value: String?): ChatMode =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) || it.label.equals(value, ignoreCase = true) }
+                ?: INSTANT
+    }
+}
 
 data class AppAction(
     val action: String,
@@ -171,6 +185,7 @@ data class AppSettings(
     val freeModelsOnly: Boolean = false,
     val thinkMode: Boolean = false,
     val thinkLevel: ThinkLevel = ThinkLevel.OFF,
+    val chatMode: ChatMode = ChatMode.INSTANT,
     val replyDelaySeconds: Int = 0,
     val autoQueueDelayedReply: Boolean = false,
     val imageProvider: String = IMAGE_PROVIDER_HF,
@@ -179,7 +194,8 @@ data class AppSettings(
     val cloudflareApiToken: String = "",
     val customImageModel: String = "",
     val useCloudMic: Boolean = false,
-    val useCloudTts: Boolean = false,
+    val useCloudTts: Boolean = true,
+    val useOfflineTtsFallback: Boolean = false,
     val ttsLanguage: String = "hi-IN",
     val ttsSpeed: Float = 1.0f,
     val ttsBaseUrl: String = "",
@@ -316,6 +332,7 @@ data class ChatMessage(
     val sources: List<WebSearchSource> = emptyList(),
     val warningTag: String = "",
     val isStreaming: Boolean = false,
+    val isCutOff: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -328,6 +345,7 @@ data class AiChatResult(
     val usedProvider: String = "",
     val sources: List<WebSearchSource> = emptyList(),
     val warningTag: String = "",
+    val finishReason: String = "",
     val error: String? = null
 )
 

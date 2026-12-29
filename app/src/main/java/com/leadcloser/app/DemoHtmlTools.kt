@@ -194,7 +194,7 @@ object DemoHtmlTools {
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                         put(MediaStore.Downloads.MIME_TYPE, "text/html")
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LeadCloser")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LeadCloser_Demos")
                         put(MediaStore.Downloads.IS_PENDING, 1)
                     }
                     val resolver = context.contentResolver
@@ -207,7 +207,7 @@ object DemoHtmlTools {
                     values.clear()
                     values.put(MediaStore.Downloads.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
-                    "Downloads/LeadCloser/$safeName"
+                    "Downloads/LeadCloser_Demos/$safeName"
                 } else {
                     val file = saveInternalDemoFile(context, html, safeName.removeSuffix(".html"))
                     file.absolutePath
@@ -224,6 +224,25 @@ object DemoHtmlTools {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(intent, "Share demo website (.html)").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    }
+
+    fun shareScreenshot(context: Context, bitmap: android.graphics.Bitmap): Result<Unit> = runCatching {
+        val dir = File(context.cacheDir, "demo_shots").apply { if (!exists()) mkdirs() }
+        val file = File(dir, "demo_shot_${UUID.randomUUID().toString().take(8)}.png")
+        java.io.FileOutputStream(file).use { out ->
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 92, out)
+            out.flush()
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share demo screenshot").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(chooser)

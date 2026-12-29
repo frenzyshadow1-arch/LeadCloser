@@ -225,6 +225,7 @@ fun LeadCloserApp() {
     val profiles by LeadStore.profilesFlow.collectAsState()
     val syncedModels by LeadStore.modelsFlow.collectAsState()
     val mediaAssets by LeadStore.mediaFlow.collectAsState()
+    val savedDemos by LeadStore.demosFlow.collectAsState()
     val settings by LeadStore.settingsFlow.collectAsState()
     val listenerConnected by LeadNotificationListener.isConnected.collectAsState()
     val activeReplyLeadIds by DirectReplyManager.activeLeadIdsFlow.collectAsState()
@@ -245,6 +246,7 @@ fun LeadCloserApp() {
         LeadStore.refreshProfiles(context)
         LeadStore.refreshModels(context)
         LeadStore.refreshMedia(context)
+        LeadStore.refreshDemos(context)
         listenerEnabled = LeadNotificationListener.isPermissionEnabled(context)
     }
 
@@ -596,6 +598,7 @@ fun LeadCloserApp() {
 
                 AppTab.LIBRARY -> LibraryScreen(
                     assets = mediaAssets,
+                    savedDemos = savedDemos,
                     settings = settings,
                     onOpenSettings = { selectedTab = AppTab.SETTINGS.ordinal },
                     onNotify = ::showMessage
@@ -1110,10 +1113,20 @@ private fun FollowUpScreen(
 @Composable
 private fun LibraryScreen(
     assets: List<MediaAsset>,
+    savedDemos: List<DemoAsset> = emptyList(),
     settings: AppSettings,
     onOpenSettings: () -> Unit,
     onNotify: (String) -> Unit
 ) {
+    var previewDemoHtml by remember { mutableStateOf<String?>(null) }
+    if (previewDemoHtml != null) {
+        DemoPreviewDialog(
+            html = previewDemoHtml!!,
+            onDismiss = { previewDemoHtml = null },
+            onAutoFix = { _ -> previewDemoHtml = null; onNotify("Use Chat → Edit This to update the demo") },
+            onNotify = onNotify
+        )
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -1434,6 +1447,57 @@ private fun LibraryScreen(
                 }
             }
         }
+
+        if (savedDemos.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Saved Demos (${savedDemos.size})",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = ForestGreen,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+            )
+            savedDemos.take(15).forEach { demo ->
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardSurface),
+                    border = BorderStroke(1.dp, BronzeDividerColor),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(demo.title.ifBlank { "Saved Demo" }, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkDark, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Text("${demo.score}/100", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Bronze)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = { previewDemoHtml = demo.html },
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) { Text("Preview", fontSize = 11.sp) }
+                            OutlinedButton(
+                                onClick = { DemoHtmlTools.shareHtml(context, demo.html).onFailure { onNotify("Share failed") } },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) { Text("Share .html", fontSize = 11.sp) }
+                            OutlinedButton(
+                                onClick = {
+                                    LeadStore.deleteDemo(context, demo.id)
+                                    onNotify("Demo deleted")
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) { Text("Delete", fontSize = 11.sp, color = ErrorRed) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1627,7 +1691,7 @@ private fun SettingsScreen(
     var verifyProgress by remember { mutableStateOf("") }
 
     var useCloudMic by remember(settings.useCloudMic) { mutableStateOf(settings.useCloudMic) }
-    var useCloudTts by remember(settings.useCloudTts) { mutableStateOf(settings.useCloudTts) }
+    var useOfflineTtsFallback by remember(settings.useOfflineTtsFallback) { mutableStateOf(settings.useOfflineTtsFallback) }
     var ttsLanguage by remember(settings.ttsLanguage) { mutableStateOf(settings.ttsLanguage.ifBlank { "hi-IN" }) }
     var ttsSpeed by remember(settings.ttsSpeed) { mutableStateOf(settings.ttsSpeed.coerceIn(0.85f, 1.2f)) }
     var ttsBaseUrl by remember(settings.ttsBaseUrl) { mutableStateOf(settings.ttsBaseUrl) }
@@ -1670,7 +1734,8 @@ private fun SettingsScreen(
             cloudflareApiToken = cloudflareApiToken.trim(),
             customImageModel = customImageModel.trim(),
             useCloudMic = useCloudMic,
-            useCloudTts = useCloudTts,
+            useCloudTts = !useOfflineTtsFallback,
+            useOfflineTtsFallback = useOfflineTtsFallback,
             ttsLanguage = ttsLanguage.ifBlank { "hi-IN" },
             ttsSpeed = ttsSpeed.coerceIn(0.85f, 1.2f),
             ttsBaseUrl = ttsBaseUrl.trim(),
@@ -2328,9 +2393,9 @@ private fun SettingsScreen(
                         border = BorderStroke(1.dp, HairlineBorder)
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Voice & Mic (Device Default)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Text("Voice & Mic (Cloud Hindi Voice Default)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
                             Text(
-                                text = "Uses free on-device Android SpeechRecognizer & TextToSpeech by default (Devanagari-safe). Enable cloud only if your gateway supports it.",
+                                text = "Cloud Hindi Voice is default for natural playback (cached per message). On-device Android SpeechRecognizer is default for Mic.",
                                 fontSize = 11.sp,
                                 color = InkMuted
                             )
@@ -2377,12 +2442,12 @@ private fun SettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Optional Cloud TTS (/audio/speech)", fontSize = 12.sp, color = InkDark, modifier = Modifier.weight(1f))
+                                Text("Offline Fallback (Android TTS)", fontSize = 12.sp, color = InkDark, modifier = Modifier.weight(1f))
                                 Switch(
-                                    checked = useCloudTts,
+                                    checked = useOfflineTtsFallback,
                                     onCheckedChange = { checked ->
-                                        useCloudTts = checked
-                                        onSaveSettings(buildCurrentSettings().copy(useCloudTts = checked))
+                                        useOfflineTtsFallback = checked
+                                        onSaveSettings(buildCurrentSettings().copy(useOfflineTtsFallback = checked, useCloudTts = !checked))
                                     },
                                     colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
                                 )

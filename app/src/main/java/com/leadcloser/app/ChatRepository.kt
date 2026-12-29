@@ -237,6 +237,11 @@ object ChatRepository {
                         emptyList<String>() to emptyList()
                     }
 
+                    val lowerReply = result.content.lowercase()
+                    val looksLikeHtml = lowerReply.contains("<!doctype html") || lowerReply.contains("<html")
+                    val missingClosingHtml = looksLikeHtml && !lowerReply.contains("</html>")
+                    val isCutOff = result.finishReason.equals("length", ignoreCase = true) || missingClosingHtml
+
                     LeadStore.updateChatMessage(appCtx, assistantId, persist = true) { msg ->
                         msg.copy(
                             content = result.content.ifBlank {
@@ -250,7 +255,8 @@ object ChatRepository {
                             warningTag = warningTag,
                             errorText = "",
                             failedPrompt = "",
-                            isStreaming = false
+                            isStreaming = false,
+                            isCutOff = isCutOff
                         )
                     }
 
@@ -326,6 +332,81 @@ object ChatRepository {
         job.invokeOnCompletion {
             if (job.isCancelled) {
                 runCatching { activeConnection?.disconnect() }
+            }
+        }
+        activeJob = job
+    }
+
+    fun continueCutOffMessage(
+        context: Context,
+        messageId: String
+    ) {
+        val appCtx = context.applicationContext
+        if (_isGenerating.value) return
+        val existing = LeadStore.chatFlow.value.firstOrNull { it.id == messageId } ?: return
+        val settings = LeadStore.loadSettings(appCtx)
+        if (settings.apiBaseUrl.isBlank()) {
+            showBanner("Set API Base URL in Settings", BannerType.ERROR)
+            return
+        }
+
+        _isGenerating.value = true
+        _stageText.value = "Continuing HTML..."
+        _elapsedSeconds.value = 0
+
+        val tail = existing.content.takeLast(1200)
+        val prompt = "Continue EXACTLY from where the previous HTML cut off. Output ONLY the remaining code until </html> without repeating what was already sent.\n\nPrevious ending:\n$tail"
+        val continuationTurn = listOf(
+            ChatMessage(id = UUID.randomUUID().toString(), role = "user", content = prompt)
+        )
+
+        val job = scope.launch {
+            try {
+                val result = AiClient.chatStream(
+                    settings = settings,
+                    conversation = continuationTurn,
+                    thinkLevel = ThinkLevel.MED,
+                    demoHtmlMode = true,
+                    context = appCtx,
+                    onRegisterConnection = { activeConnection = it },
+                    onStage = { _stageText.value = it }
+                )
+                if (result.usage.totalTokens > 0) {
+                    LeadStore.recordTokenUsage(appCtx, result.usage.totalTokens)
+                }
+                if (result.error != null) {
+                    showBanner(result.error, BannerType.ERROR)
+                } else {
+                    val combined = existing.content + "\n" + result.content
+                    val stillCutOff = result.finishReason.equals("length", ignoreCase = true) ||
+                        !combined.lowercase().contains("</html>")
+                    LeadStore.updateChatMessage(appCtx, messageId, persist = true) { msg ->
+                        msg.copy(
+                            content = combined,
+                            totalTokens = msg.totalTokens + result.usage.totalTokens,
+                            isCutOff = stillCutOff,
+                            isStreaming = false
+                        )
+                    }
+                    DemoHtmlTools.extractHtmlFromMessage(combined)?.let { html ->
+                        val audit = DemoHtmlTools.auditHtml(html)
+                        LeadStore.saveDemo(
+                            appCtx,
+                            DemoAsset(
+                                id = UUID.randomUUID().toString(),
+                                title = "Continued Demo",
+                                html = html,
+                                score = audit.score
+                            )
+                        )
+                    }
+                }
+            } finally {
+                activeConnection = null
+                _isGenerating.value = false
+                _stageText.value = ""
+                _elapsedSeconds.value = 0
+                activeJob = null
             }
         }
         activeJob = job

@@ -299,12 +299,17 @@ object VoiceGenClient {
             if (bytes.size < 256) {
                 throw IllegalStateException("Empty audio response")
             }
-            val outFile = File(voiceDir(context), "voice_${UUID.randomUUID().toString().take(8)}.mp3")
+            val outFile = if (cacheKey.isNotBlank()) {
+                val cDir = File(context.cacheDir, VOICE_DIR_NAME).apply { if (!exists()) mkdirs() }
+                File(cDir, "msg_${cacheKey.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.mp3")
+            } else {
+                File(voiceDir(context), "voice_${UUID.randomUUID().toString().take(8)}.mp3")
+            }
             FileOutputStream(outFile).use {
                 it.write(bytes)
                 it.flush()
             }
-            VoiceResult(filePath = outFile.absolutePath, source = "Cloud TTS")
+            VoiceResult(filePath = outFile.absolutePath, source = "Cloud Hindi Voice")
         }
     }
 

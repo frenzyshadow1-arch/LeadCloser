@@ -55,9 +55,35 @@ object AiClient {
         val detail: String = ""
     )
 
+    private val HTML_INTENT_KEYWORDS = listOf(
+        "html", "website", "web page", "webpage", "landing page", "demo site", "demo website",
+        "single-file", "single file", "portfolio site", "menu page", "storefront", "boutique site",
+        "site banao", "website banao", "website bana", "demo bana", "edit html", "change color"
+    )
+
+    fun isHtmlIntent(userText: String): Boolean {
+        val lower = userText.lowercase(Locale.US)
+        return HTML_INTENT_KEYWORDS.any { lower.contains(it) } ||
+            lower.contains("<!doctype html") || lower.contains("<html")
+    }
+
     fun isBusinessOrActionIntent(userText: String): Boolean {
         val lower = userText.lowercase(Locale.US)
         return BUSINESS_INTENT_KEYWORDS.any { lower.contains(it) }
+    }
+
+    fun estimateContextTokens(conversation: List<ChatMessage>, systemHintChars: Int = 280): Int {
+        var chars = systemHintChars
+        val recent = conversation.takeLast(12)
+        recent.forEachIndexed { idx, msg ->
+            val html = DemoHtmlTools.extractHtmlFromMessage(msg.content)
+            chars += if (html != null && idx < recent.lastIndex - 1) {
+                40
+            } else {
+                msg.content.length
+            }
+        }
+        return (chars / 4).coerceAtLeast(0)
     }
 
     private fun scoreModelForTask(modelId: String, heavyTask: Boolean): Int {
@@ -322,15 +348,21 @@ object AiClient {
         onStreamDelta: (String, String, String) -> Unit = { _, _, _ -> } // (accumulatedText, usedModel, usedProvider)
     ): AiChatResult = withContext(Dispatchers.IO) {
         val lastUserText = conversation.lastOrNull { it.role == "user" }?.content.orEmpty()
-        val needsBusinessContext = demoHtmlMode || planMode || isBusinessOrActionIntent(lastUserText)
-        val heavyTask = demoHtmlMode || deepResearch || planMode || thinkLevel == ThinkLevel.MED || thinkLevel == ThinkLevel.HIGH
+        val autoHtmlMode = demoHtmlMode || isHtmlIntent(lastUserText)
+        val isEditingDemo = autoHtmlMode && (
+            lastUserText.lowercase(Locale.US).let {
+                it.contains("edit") || it.contains("update") || it.contains("change") || it.contains("fix") || it.contains("badal")
+            }
+        )
+        val needsBusinessContext = autoHtmlMode || planMode || isBusinessOrActionIntent(lastUserText)
+        val heavyTask = autoHtmlMode || deepResearch || planMode || thinkLevel == ThinkLevel.MED || thinkLevel == ThinkLevel.HIGH
 
         val systemPrompt = buildChatSystemPrompt(
             settings = settings,
             thinkLevel = thinkLevel,
             deepResearch = deepResearch,
             planMode = planMode,
-            demoHtmlMode = demoHtmlMode,
+            demoHtmlMode = autoHtmlMode,
             needsBusinessContext = needsBusinessContext,
             searchSources = searchSources
         )
@@ -341,10 +373,22 @@ object AiClient {
             recent.forEachIndexed { idx, msg ->
                 val role = if (msg.role == "assistant") "assistant" else "user"
                 val isLastUser = idx == recent.lastIndex && role == "user"
-                val textBody = if (isLastUser && !attachedFileText.isNullOrBlank()) {
+                val rawBody = if (isLastUser && !attachedFileText.isNullOrBlank()) {
                     "${msg.content}\n\n[Attached File]:\n${attachedFileText.take(6_000)}"
                 } else {
                     msg.content
+                }
+                val isLatestAssistantHtml = role == "assistant" && idx >= recent.lastIndex - 1
+                val extractedPrevHtml = if (role == "assistant") DemoHtmlTools.extractHtmlFromMessage(rawBody) else null
+                val textBody = if (extractedPrevHtml != null && !(isEditingDemo && isLatestAssistantHtml)) {
+                    val prose = rawBody
+                        .replace(Regex("(?is)```html.*?```"), "[Saved Demo: demo.html]")
+                        .replace(Regex("(?is)<!doctype\\s+html.*?</html>"), "[Saved Demo: demo.html]")
+                        .replace(Regex("(?is)<html.*?</html>"), "[Saved Demo: demo.html]")
+                        .trim()
+                    prose.ifBlank { "[Saved Demo: demo.html]" }
+                } else {
+                    rawBody
                 }
 
                 if (isLastUser && !attachedImageBase64.isNullOrBlank()) {
@@ -385,8 +429,9 @@ object AiClient {
         }
 
         val maxTokens = when {
-            demoHtmlMode -> 4096
-            deepResearch || planMode -> 3200
+            autoHtmlMode -> 4096
+            deepResearch || planMode -> 2400
+            thinkLevel == ThinkLevel.OFF -> 900
             else -> thinkLevel.maxTokens
         }
         val temperature = when {
@@ -446,7 +491,8 @@ object AiClient {
                     remoteQuota = response.remoteQuota,
                     usedModel = usedModel,
                     usedProvider = usedProvider,
-                    sources = searchSources
+                    sources = searchSources,
+                    finishReason = response.finishReason
                 )
             }
 
@@ -578,7 +624,8 @@ object AiClient {
         val remoteQuota: RemoteQuotaSnapshot? = null,
         val httpCode: Int = 0,
         val isTimeout: Boolean = false,
-        val error: String? = null
+        val error: String? = null,
+        val finishReason: String = ""
     )
 
     private fun executeChatRequest(
@@ -726,6 +773,7 @@ object AiClient {
                 onStage("Streaming reply...")
                 val acc = StringBuilder()
                 var usage: TokenUsage? = null
+                var streamFinishReason = ""
                 var lastEmitMs = 0L
 
                 BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { reader ->
@@ -741,7 +789,10 @@ object AiClient {
                             if (data == "[DONE]") break
                             runCatching {
                                 val obj = JSONObject(data)
-                                val deltaObj = obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
+                                val choiceObj = obj.optJSONArray("choices")?.optJSONObject(0)
+                                val fr = choiceObj?.optString("finish_reason").orEmpty()
+                                if (fr.isNotBlank() && fr != "null") streamFinishReason = fr
+                                val deltaObj = choiceObj?.optJSONObject("delta")
                                 val piece = deltaObj?.optString("content").orEmpty()
                                 if (piece.isNotEmpty()) {
                                     acc.append(piece)
@@ -773,7 +824,7 @@ object AiClient {
                     fullText.length / 4,
                     ((promptChars + fullText.length) / 4).coerceAtLeast(1)
                 )
-                return RawCompletionResponse(fullText, finalUsage, headerQuota, code)
+                return RawCompletionResponse(fullText, finalUsage, headerQuota, code, finishReason = streamFinishReason)
             } else {
                 // Standard JSON non-streaming response
                 val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { it.readText() }
@@ -794,7 +845,8 @@ object AiClient {
                     val estimatedTotal = ((promptChars + content.length) / 4).coerceAtLeast(1)
                     TokenUsage(promptChars / 4, content.length / 4, estimatedTotal)
                 }
-                return RawCompletionResponse(content, usage, headerQuota, code)
+                val nsFinishReason = root.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason").orEmpty()
+                return RawCompletionResponse(content, usage, headerQuota, code, finishReason = nsFinishReason)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -938,7 +990,18 @@ object AiClient {
                         .ifBlank { id.substringBefore("/", "") }
                         .trim()
                     val isFree = detectIfFreeModel(id, item)
-                    models.add(ModelInfo(id = id, owner = owner, isFree = isFree, profileKey = profileKey))
+                    val ctxLen = obj.optInt("context_length", obj.optInt("context_window", 128_000)).coerceAtLeast(2_048)
+                    val maxOut = obj.optInt("max_output_tokens", obj.optInt("max_completion_tokens", 4_096)).coerceAtLeast(256)
+                    models.add(
+                        ModelInfo(
+                            id = id,
+                            owner = owner,
+                            isFree = isFree,
+                            profileKey = profileKey,
+                            contextLength = ctxLen,
+                            maxOutputTokens = maxOut
+                        )
+                    )
                 }
             } else {
                 errorMsg = extractConciseErrorMessage(code, body, null)
