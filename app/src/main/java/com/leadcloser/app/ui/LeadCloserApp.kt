@@ -3673,11 +3673,6 @@ private fun EmptyStateCard(title: String, subtitle: String) {
         }
     }
 }
-)
-            }
-        }
-    }
-}
 
 @Composable
 private fun DemoPreviewDialog(
