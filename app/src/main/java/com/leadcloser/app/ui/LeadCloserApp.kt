@@ -1100,6 +1100,8 @@ private fun ChatScreen(
     var plusMenuExpanded by remember { mutableStateOf(false) }
     var deepResearchMode by remember { mutableStateOf(false) }
     var planMode by remember { mutableStateOf(false) }
+    var demoHtmlMode by remember { mutableStateOf(false) }
+    var previewHtml by remember { mutableStateOf<String?>(null) }
     var attachedImageBase64 by remember { mutableStateOf<String?>(null) }
     var attachedImageLabel by remember { mutableStateOf("") }
     var attachedFileText by remember { mutableStateOf<String?>(null) }
