@@ -123,6 +123,7 @@ import com.leadcloser.app.QuotaStats
 import com.leadcloser.app.ChatMessage
 import com.leadcloser.app.ChatRepository
 import com.leadcloser.app.CloudMicRecorder
+import com.leadcloser.app.DebugLogStore
 import com.leadcloser.app.DemoHtmlTools
 import com.leadcloser.app.LeadStore
 import com.leadcloser.app.ModelAccessStatus
@@ -806,9 +807,18 @@ internal fun ChatScreen(
                                         }
                                         VoiceGenClient.togglePlay(vr.filePath)
                                     }.onFailure { err ->
+                                        DebugLogStore.append(context, "Voice", err.message ?: "Cloud voice error")
                                         ChatRepository.showBanner(
-                                            "Cloud voice unavailable (${err.message?.take(28)})",
+                                            "Cloud voice unavailable — playing offline voice",
                                             BannerType.WARNING
+                                        )
+                                        VoiceGenClient.toggleSpeakMessage(
+                                            context = context,
+                                            messageId = msg.id,
+                                            rawText = msg.content,
+                                            settings = settings,
+                                            onNotice = { n -> ChatRepository.showBanner(n, BannerType.WARNING) },
+                                            onError = { e -> ChatRepository.showBanner(e, BannerType.ERROR) }
                                         )
                                     }
                                 }
@@ -1844,7 +1854,7 @@ internal fun DemoPreviewDialog(
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, HairlineBorder),
-                        modifier = Modifier.fillMaxWidth().height(300.dp)
+                        modifier = Modifier.fillMaxWidth().height(440.dp)
                     ) {
                         AndroidView(
                             factory = { ctx ->
@@ -1853,6 +1863,8 @@ internal fun DemoPreviewDialog(
                                     settings.javaScriptEnabled = true
                                     settings.allowFileAccess = false
                                     settings.domStorageEnabled = true
+                                    settings.useWideViewPort = true
+                                    settings.loadWithOverviewMode = true
                                     webChromeClient = object : WebChromeClient() {
                                         override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
                                             if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
@@ -1881,6 +1893,16 @@ internal fun DemoPreviewDialog(
                                     }
                                     loadDataWithBaseURL("https://demo.local/", html, "text/html", "UTF-8", null)
                                 }
+                            },
+                            update = { wv ->
+                                wv.settings.useWideViewPort = !isMobileViewport
+                                wv.settings.loadWithOverviewMode = !isMobileViewport
+                                wv.settings.userAgentString = if (isMobileViewport) {
+                                    null
+                                } else {
+                                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+                                }
+                                wv.reload()
                             },
                             modifier = Modifier.fillMaxSize()
                         )

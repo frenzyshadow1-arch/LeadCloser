@@ -82,7 +82,8 @@ object DirectReplyManager {
         if (cleanText.isEmpty()) return
 
         val settings = LeadStore.loadSettings(context)
-        val delaySec = if (forceInstant) 0 else (delaySecondsOverride ?: settings.replyDelaySeconds)
+        val rawDelay = if (forceInstant) 0 else (delaySecondsOverride ?: settings.replyDelaySeconds)
+        val delaySec = if (!forceInstant && settings.confirmBeforeSend && rawDelay <= 0) 10 else rawDelay
 
         if (delaySec <= 0) {
             cancel(lead.id)

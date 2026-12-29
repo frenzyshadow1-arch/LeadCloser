@@ -229,6 +229,7 @@ object ChatRepository {
                             isStreaming = false
                         )
                     }
+                    DebugLogStore.append(appCtx, "Chat", "${result.usedProvider}/${result.usedModel}: ${result.error}")
                     showBanner(result.error, BannerType.ERROR, details = result.error)
                 } else {
                     val (applied, photoActions) = if (result.actions.isNotEmpty()) {
