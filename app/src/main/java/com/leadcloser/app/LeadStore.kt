@@ -63,6 +63,7 @@ object LeadStore {
     private const val KEY_PERSONAL_BLOCKLIST = "personal_blocklist"
     private const val KEY_CLIENT_KEYWORDS = "client_keywords"
     private const val KEY_GROUP_WHITELIST = "group_whitelist"
+    private const val KEY_CONNECTORS = "plugin_connectors_json"
     private const val KEY_CONFIRM_BEFORE_SEND = "confirm_before_send"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
@@ -99,6 +100,8 @@ object LeadStore {
     val chatFlow: StateFlow<List<ChatMessage>> = _chatFlow.asStateFlow()
 
     private val _profilesFlow = MutableStateFlow<List<ProviderProfile>>(emptyList())
+    private val _connectorsFlow = MutableStateFlow<List<PluginConnector>>(emptyList())
+    val connectorsFlow: StateFlow<List<PluginConnector>> = _connectorsFlow.asStateFlow()
     val profilesFlow: StateFlow<List<ProviderProfile>> = _profilesFlow.asStateFlow()
 
     private val _modelsFlow = MutableStateFlow<List<ModelInfo>>(emptyList())
@@ -1341,6 +1344,75 @@ object LeadStore {
             }
             writeSessionsLocked(context, sessions)
             _sessionsFlow.value = sessions
+        }
+    }
+
+    fun refreshConnectors(context: Context): List<PluginConnector> {
+        val loaded = synchronized(lock) {
+            val raw = prefs(context).getString(KEY_CONNECTORS, "[]") ?: "[]"
+            runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    PluginConnector(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        kind = o.optString("kind", "github"),
+                        endpointUrl = o.optString("endpointUrl"),
+                        repoOrResource = o.optString("repoOrResource"),
+                        token = o.optString("token"),
+                        enabled = o.optBoolean("enabled", true)
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
+        _connectorsFlow.value = loaded
+        return loaded
+    }
+
+    fun upsertConnector(context: Context, connector: PluginConnector) {
+        synchronized(lock) {
+            val list = refreshConnectors(context).toMutableList()
+            val id = connector.id.ifBlank { "c_${System.currentTimeMillis()}" }
+            val saved = connector.copy(id = id)
+            val idx = list.indexOfFirst { it.id == id }
+            if (idx >= 0) list[idx] = saved else list.add(0, saved)
+            val arr = JSONArray()
+            list.forEach { c ->
+                arr.put(
+                    JSONObject()
+                        .put("id", c.id)
+                        .put("name", c.name)
+                        .put("kind", c.kind)
+                        .put("endpointUrl", c.endpointUrl)
+                        .put("repoOrResource", c.repoOrResource)
+                        .put("token", c.token)
+                        .put("enabled", c.enabled)
+                )
+            }
+            prefs(context).edit().putString(KEY_CONNECTORS, arr.toString()).apply()
+            _connectorsFlow.value = list
+        }
+    }
+
+    fun deleteConnector(context: Context, id: String) {
+        synchronized(lock) {
+            val list = refreshConnectors(context).filterNot { it.id == id }
+            val arr = JSONArray()
+            list.forEach { c ->
+                arr.put(
+                    JSONObject()
+                        .put("id", c.id)
+                        .put("name", c.name)
+                        .put("kind", c.kind)
+                        .put("endpointUrl", c.endpointUrl)
+                        .put("repoOrResource", c.repoOrResource)
+                        .put("token", c.token)
+                        .put("enabled", c.enabled)
+                )
+            }
+            prefs(context).edit().putString(KEY_CONNECTORS, arr.toString()).apply()
+            _connectorsFlow.value = list
         }
     }
 }

@@ -127,6 +127,16 @@ enum class ChatMode(val label: String) {
     }
 }
 
+data class PluginConnector(
+    val id: String,
+    val name: String,
+    val kind: String = "github", // github | gdrive | webhook | custom
+    val endpointUrl: String = "",
+    val repoOrResource: String = "",
+    val token: String = "",
+    val enabled: Boolean = true
+)
+
 data class AppAction(
     val action: String,
     val value: String = "",

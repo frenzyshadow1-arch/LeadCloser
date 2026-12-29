@@ -171,6 +171,8 @@ import com.leadcloser.app.LeadNotificationListener
 import com.leadcloser.app.LeadPipeline
 import com.leadcloser.app.LeadStatus
 import com.leadcloser.app.LeadStore
+import com.leadcloser.app.PluginConnectorClient
+import com.leadcloser.app.PluginConnector
 import com.leadcloser.app.MediaAsset
 import com.leadcloser.app.ModelAccessStatus
 import com.leadcloser.app.ModelInfo
@@ -209,7 +211,8 @@ private enum class SettingsSection(val label: String) {
     AI_MODELS("AI & Models"),
     QUOTA("Quota & Limits"),
     BUSINESS("Business Profile"),
-    AUTOMATION("Automation & Test")
+    AUTOMATION("Automation & Test"),
+    CONNECTORS("Connectors")
 }
 
 internal val BronzeDividerColor = Bronze.copy(alpha = 0.25f)
@@ -1953,6 +1956,7 @@ private fun SettingsScreen(
                     SettingsSection.QUOTA -> Icons.Outlined.Speed
                     SettingsSection.BUSINESS -> Icons.Outlined.BusinessCenter
                     SettingsSection.AUTOMATION -> Icons.Outlined.NotificationsActive
+                    SettingsSection.CONNECTORS -> Icons.Outlined.Link
                 }
                 FilterChip(
                     selected = activeSection == section,
@@ -2945,6 +2949,133 @@ private fun SettingsScreen(
                                     Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Import JSON", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection.CONNECTORS -> {
+                    val connectors by LeadStore.connectorsFlow.collectAsState()
+                    var cName by remember { mutableStateOf("GitHub (Self-Code)") }
+                    var cKind by remember { mutableStateOf("github") }
+                    var cRepo by remember { mutableStateOf("") }
+                    var cUrl by remember { mutableStateOf("") }
+                    var cToken by remember { mutableStateOf("") }
+                    var testingId by remember { mutableStateOf("") }
+
+                    LaunchedEffect(Unit) { LeadStore.refreshConnectors(context) }
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Add Plugin Connector", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Text("Connect GitHub (to read/commit code & trigger CI APK builds), Google Drive, or custom webhooks. Tokens stay local.", fontSize = 11.sp, color = InkMuted)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("github" to "GitHub", "gdrive" to "Google Drive", "webhook" to "Webhook / REST").forEach { (k, label) ->
+                                    FilterChip(
+                                        selected = cKind == k,
+                                        onClick = {
+                                            cKind = k
+                                            if (cName.isBlank() || cName.startsWith("GitHub") || cName.startsWith("Google") || cName.startsWith("Webhook")) {
+                                                cName = if (k == "github") "GitHub (Self-Code)" else label
+                                            }
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ForestGreen, selectedLabelColor = Color.White)
+                                    )
+                                }
+                            }
+                            OutlinedTextField(value = cName, onValueChange = { cName = it }, label = { Text("Connector Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            if (cKind == "github") {
+                                OutlinedTextField(value = cRepo, onValueChange = { cRepo = it }, label = { Text("Repository (owner/repo)") }, placeholder = { Text("username/LeadCloser") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            } else {
+                                OutlinedTextField(value = cUrl, onValueChange = { cUrl = it }, label = { Text("Endpoint URL") }, placeholder = { Text("https://...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            }
+                            OutlinedTextField(
+                                value = cToken,
+                                onValueChange = { cToken = it },
+                                label = { Text("Token / API Key (optional)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    LeadStore.upsertConnector(
+                                        context,
+                                        PluginConnector(
+                                            id = "",
+                                            name = cName.trim().ifBlank { cKind },
+                                            kind = cKind,
+                                            endpointUrl = cUrl.trim(),
+                                            repoOrResource = cRepo.trim(),
+                                            token = cToken.trim(),
+                                            enabled = true
+                                        )
+                                    )
+                                    cRepo = ""
+                                    cUrl = ""
+                                    cToken = ""
+                                    onNotify("Connector saved")
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Save Connector") }
+                        }
+                    }
+
+                    connectors.forEach { conn ->
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            border = BorderStroke(1.dp, BronzeDividerColor)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(conn.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkDark)
+                                        Text(
+                                            text = "${conn.kind.uppercase()} · ${conn.repoOrResource.ifBlank { conn.endpointUrl }}",
+                                            fontSize = 10.sp,
+                                            color = InkMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(onClick = { LeadStore.deleteConnector(context, conn.id); onNotify("Connector removed") }, modifier = Modifier.size(26.dp)) {
+                                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete", tint = ErrorRed, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            testingId = conn.id
+                                            scope.launch {
+                                                val res = PluginConnectorClient.testConnection(conn)
+                                                testingId = ""
+                                                onNotify(res.getOrElse { "Failed: ${it.message?.take(40)}" })
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) { Text(if (testingId == conn.id) "Testing..." else "Test", fontSize = 11.sp) }
+                                    if (conn.kind == "github") {
+                                        Button(
+                                            onClick = {
+                                                scope.launch {
+                                                    val res = PluginConnectorClient.githubTriggerWorkflow(conn)
+                                                    onNotify(res.getOrElse { "CI Error: ${it.message?.take(40)}" })
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(30.dp)
+                                        ) { Text("Build APK", fontSize = 11.sp) }
+                                    }
                                 }
                             }
                         }
