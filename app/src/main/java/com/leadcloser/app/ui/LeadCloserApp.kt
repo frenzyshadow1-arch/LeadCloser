@@ -147,7 +147,10 @@ import com.leadcloser.app.AiClient
 import com.leadcloser.app.AppAction
 import com.leadcloser.app.AppSettings
 import com.leadcloser.app.ChatMessage
+import com.leadcloser.app.CloudMicRecorder
+import com.leadcloser.app.DemoAsset
 import com.leadcloser.app.DemoHtmlTools
+import com.leadcloser.app.FollowUpReminderReceiver
 import com.leadcloser.app.DirectReplyManager
 import com.leadcloser.app.ImageGenClient
 import android.webkit.ConsoleMessage
@@ -887,6 +890,26 @@ private fun LeadCard(
                     Spacer(Modifier.width(6.dp))
                     Text("Chat", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
+
+                val cardContext = LocalContext.current
+                OutlinedButton(
+                    onClick = {
+                        val ok = FollowUpReminderReceiver.schedule24hReminder(cardContext, lead)
+                        if (ok) {
+                            android.widget.Toast.makeText(
+                                cardContext,
+                                "Reminder set for 24h → ${lead.sender}",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    border = BorderStroke(1.dp, HairlineBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen)
+                ) {
+                    Icon(Icons.Outlined.Alarm, contentDescription = "Remind in 24h", modifier = Modifier.size(16.dp))
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -1102,6 +1125,23 @@ private fun ChatScreen(
     var planMode by remember { mutableStateOf(false) }
     var demoHtmlMode by remember { mutableStateOf(false) }
     var previewHtml by remember { mutableStateOf<String?>(null) }
+    var isRecordingMic by remember { mutableStateOf(false) }
+    var isTranscribingMic by remember { mutableStateOf(false) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            CloudMicRecorder.start(context)
+                .onSuccess {
+                    isRecordingMic = true
+                    onNotify("Recording... tap mic again to send")
+                }
+                .onFailure { onNotify("Mic error: ${it.message}") }
+        } else {
+            onNotify("Microphone permission denied")
+        }
+    }
     var attachedImageBase64 by remember { mutableStateOf<String?>(null) }
     var attachedImageLabel by remember { mutableStateOf("") }
     var attachedFileText by remember { mutableStateOf<String?>(null) }
@@ -1641,6 +1681,16 @@ private fun ChatScreen(
                                 }
                             )
                             DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.BusinessCenter, contentDescription = null, tint = Bronze) },
+                                text = { Text("Template: Boutique / Menu / Gym", fontSize = 12.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    demoHtmlMode = true
+                                    onDraftChange("Build a premium mobile-first Boutique Store demo website with Hero, Catalog grid, Pricing, and WhatsApp CTA button.")
+                                    onNotify("Demo template loaded — edit name or tap Send")
+                                }
+                            )
+                            DropdownMenuItem(
                                 leadingIcon = { Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Bronze) },
                                 text = { Text(if (planMode) "Turn Off Plan Mode" else "Plan Mode (Best Effort)", fontSize = 13.sp) },
                                 onClick = {
@@ -1687,6 +1737,71 @@ private fun ChatScreen(
                     )
 
                     Spacer(Modifier.width(8.dp))
+
+                    Surface(
+                        onClick = {
+                            if (isTranscribingMic) return@Surface
+                            if (isRecordingMic) {
+                                isRecordingMic = false
+                                val file = CloudMicRecorder.stopAndGetFile()
+                                if (file == null) {
+                                    onNotify("Recording too short")
+                                    return@Surface
+                                }
+                                isTranscribingMic = true
+                                onNotify("Transcribing via Cloud...")
+                                scope.launch {
+                                    CloudMicRecorder.transcribe(context, file, LeadStore.loadSettings(context))
+                                        .onSuccess { transcript ->
+                                            onDraftChange(if (draft.isBlank()) transcript else "$draft $transcript")
+                                            onNotify("Voice transcribed")
+                                        }
+                                        .onFailure { err ->
+                                            onNotify("Cloud Mic failed: ${err.message}")
+                                        }
+                                    isTranscribingMic = false
+                                }
+                            } else {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    CloudMicRecorder.start(context)
+                                        .onSuccess {
+                                            isRecordingMic = true
+                                            onNotify("Recording... tap mic again to stop")
+                                        }
+                                        .onFailure { onNotify("Mic error: ${it.message}") }
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        shape = CircleShape,
+                        color = when {
+                            isRecordingMic -> ErrorRed
+                            isTranscribingMic -> BronzeSoft
+                            else -> CardSurface
+                        },
+                        border = BorderStroke(1.dp, if (isRecordingMic) ErrorRed else BronzeDividerColor),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isTranscribingMic) {
+                                CircularProgressIndicator(color = ForestGreen, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                            } else {
+                                Icon(
+                                    imageVector = if (isRecordingMic) Icons.Outlined.Stop else Icons.Outlined.Mic,
+                                    contentDescription = "Cloud Mic",
+                                    tint = if (isRecordingMic) Color.White else ForestGreen,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(6.dp))
 
                     val canSend = !isSending && (draft.isNotBlank() || attachedImageBase64 != null || attachedFileText != null)
                     Surface(

@@ -305,6 +305,70 @@ object LeadStore {
         prefs(context).edit().putString(KEY_PROFILE_QUOTAS, root.toString()).apply()
     }
 
+    // --- Saved HTML Demos ---
+    fun refreshDemos(context: Context): List<DemoAsset> {
+        val loaded = synchronized(lock) { readDemosLocked(context) }
+        _demosFlow.value = loaded
+        return loaded
+    }
+
+    fun saveDemo(context: Context, demo: DemoAsset) {
+        val updated = synchronized(lock) {
+            val current = readDemosLocked(context).toMutableList()
+            current.removeAll { it.id == demo.id }
+            current.add(0, demo)
+            val trimmed = current.take(40)
+            writeDemosLocked(context, trimmed)
+            trimmed
+        }
+        _demosFlow.value = updated
+    }
+
+    fun deleteDemo(context: Context, demoId: String) {
+        val updated = synchronized(lock) {
+            val next = readDemosLocked(context).filterNot { it.id == demoId }
+            writeDemosLocked(context, next)
+            next
+        }
+        _demosFlow.value = updated
+    }
+
+    private fun readDemosLocked(context: Context): List<DemoAsset> {
+        val raw = prefs(context).getString(KEY_DEMOS, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+        val list = ArrayList<DemoAsset>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val html = obj.optString("html")
+            if (html.isBlank()) continue
+            list.add(
+                DemoAsset(
+                    id = obj.optString("id"),
+                    title = obj.optString("title", "Demo Site"),
+                    html = html,
+                    score = obj.optInt("score", 0),
+                    createdAt = obj.optLong("createdAt", 0L)
+                )
+            )
+        }
+        return list.sortedByDescending { it.createdAt }
+    }
+
+    private fun writeDemosLocked(context: Context, demos: List<DemoAsset>) {
+        val arr = JSONArray()
+        demos.forEach { d ->
+            arr.put(
+                JSONObject()
+                    .put("id", d.id)
+                    .put("title", d.title)
+                    .put("html", d.html)
+                    .put("score", d.score)
+                    .put("createdAt", d.createdAt)
+            )
+        }
+        prefs(context).edit().putString(KEY_DEMOS, arr.toString()).apply()
+    }
+
     // --- Media Library ---
     fun refreshMedia(context: Context): List<MediaAsset> {
         val loaded = synchronized(lock) { readMediaLocked(context) }
