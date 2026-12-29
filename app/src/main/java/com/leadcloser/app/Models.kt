@@ -206,6 +206,7 @@ data class AppSettings(
     val searchApiKey: String = "",
     val personalBlocklist: String = "",
     val clientKeywords: String = "",
+    val groupWhitelist: String = "",
     val confirmBeforeSend: Boolean = true
 ) {
     fun parsedOwnHandles(): List<String> =

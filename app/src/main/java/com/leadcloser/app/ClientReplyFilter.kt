@@ -33,11 +33,16 @@ object ClientReplyFilter {
         settings: AppSettings,
         savedLeads: List<LeadItem>
     ): Boolean {
-        if (isGroupChat) return false
-
         val senderLower = sender.trim().lowercase(Locale.US)
         val msgLower = message.trim().lowercase(Locale.US)
         if (senderLower.isEmpty() || msgLower.isEmpty()) return false
+
+        if (isGroupChat) {
+            val whitelist = parseCsv(settings.groupWhitelist)
+            if (whitelist.isEmpty() || whitelist.none { senderLower.contains(it) }) {
+                return false
+            }
+        }
 
         // Personal contact blocklist (family/friends always skipped)
         val blocklist = parseCsv(settings.personalBlocklist)

@@ -978,6 +978,32 @@ private fun LeadCard(
                                 }
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("Custom Time...", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ForestGreen) },
+                            onClick = {
+                                showRemindMenu = false
+                                val c = java.util.Calendar.getInstance()
+                                android.app.TimePickerDialog(
+                                    cardContext,
+                                    { _, hour, minute ->
+                                        val targetCal = java.util.Calendar.getInstance().apply {
+                                            set(java.util.Calendar.HOUR_OF_DAY, hour)
+                                            set(java.util.Calendar.MINUTE, minute)
+                                            set(java.util.Calendar.SECOND, 0)
+                                            if (timeInMillis <= System.currentTimeMillis()) {
+                                                add(java.util.Calendar.DAY_OF_YEAR, 1)
+                                            }
+                                        }
+                                        FollowUpReminderReceiver.scheduleAt(cardContext, lead, targetCal.timeInMillis)
+                                        val hhmm = String.format(Locale.US, "%02d:%02d", hour, minute)
+                                        ChatRepository.showBanner("Reminder ($hhmm) → ${lead.sender}", BannerType.INFO)
+                                    },
+                                    c.get(java.util.Calendar.HOUR_OF_DAY),
+                                    c.get(java.util.Calendar.MINUTE),
+                                    false
+                                ).show()
+                            }
+                        )
                     }
                 }
             }
@@ -2929,6 +2955,7 @@ private fun SettingsScreen(
                     val debugLogs by DebugLogStore.logsFlow.collectAsState()
                     var personalBlocklist by remember(settings.personalBlocklist) { mutableStateOf(settings.personalBlocklist) }
                     var clientKeywords by remember(settings.clientKeywords) { mutableStateOf(settings.clientKeywords) }
+                    var groupWhitelist by remember(settings.groupWhitelist) { mutableStateOf(settings.groupWhitelist) }
                     var confirmBeforeSend by remember(settings.confirmBeforeSend) { mutableStateOf(settings.confirmBeforeSend) }
                     var includeKeysInBackup by remember { mutableStateOf(false) }
                     var showBackupImport by remember { mutableStateOf(false) }
@@ -3005,12 +3032,21 @@ private fun SettingsScreen(
                                 maxLines = 2,
                                 modifier = Modifier.fillMaxWidth()
                             )
+                            OutlinedTextField(
+                                value = groupWhitelist,
+                                onValueChange = { groupWhitelist = it },
+                                label = { Text("Group Whitelist (optional, comma-separated)") },
+                                placeholder = { Text("Leave blank to block all groups") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                             Button(
                                 onClick = {
                                     onSaveSettings(
                                         buildCurrentSettings().copy(
                                             personalBlocklist = personalBlocklist.trim(),
                                             clientKeywords = clientKeywords.trim(),
+                                            groupWhitelist = groupWhitelist.trim(),
                                             confirmBeforeSend = confirmBeforeSend
                                         )
                                     )

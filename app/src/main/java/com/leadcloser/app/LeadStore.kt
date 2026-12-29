@@ -59,6 +59,7 @@ object LeadStore {
     private const val KEY_SEARCH_API_KEY = "search_api_key"
     private const val KEY_PERSONAL_BLOCKLIST = "personal_blocklist"
     private const val KEY_CLIENT_KEYWORDS = "client_keywords"
+    private const val KEY_GROUP_WHITELIST = "group_whitelist"
     private const val KEY_CONFIRM_BEFORE_SEND = "confirm_before_send"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
