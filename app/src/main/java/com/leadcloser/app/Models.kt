@@ -16,6 +16,42 @@ enum class LeadStatus(val label: String) {
     }
 }
 
+enum class ThinkLevel(val label: String, val effortParam: String?, val maxTokens: Int) {
+    OFF("Off", null, 900),
+    LOW("Low", "low", 1400),
+    MED("Med", "medium", 2600),
+    HIGH("High", "high", 4096);
+
+    fun next(): ThinkLevel {
+        val vals = entries
+        return vals[(ordinal + 1) % vals.size]
+    }
+
+    companion object {
+        fun fromName(value: String?): ThinkLevel =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) || it.label.equals(value, ignoreCase = true) }
+                ?: OFF
+    }
+}
+
+enum class BannerType {
+    INFO,
+    WARNING,
+    ERROR
+}
+
+data class BannerMessage(
+    val text: String,
+    val type: BannerType = BannerType.INFO,
+    val details: String? = null
+)
+
+data class WebSearchSource(
+    val title: String,
+    val url: String,
+    val snippet: String = ""
+)
+
 enum class ModelAccessStatus(val badge: String) {
     UNKNOWN(""),
     WORKING("Working"),
@@ -113,11 +149,12 @@ data class ProfileQuotaStats(
     fun hasRemoteLimit(): Boolean =
         remainingTokens != null || remainingRequests != null || balanceLabel.isNotBlank()
 
-    fun smartPillLabel(): String = when {
+    fun smartPillLabel(fallbackTotalQuota: Long = QuotaStats.DEFAULT_TOTAL_QUOTA): String = when {
         balanceLabel.isNotBlank() -> balanceLabel
-        remainingTokens != null -> "${QuotaStats.formatCompact(remainingTokens)} tok left"
+        remainingTokens != null -> "${QuotaStats.formatCompact(remainingTokens)} left"
         remainingRequests != null -> "${remainingRequests} req left"
-        else -> "Local: ${QuotaStats.formatCompact(usedTokens)}"
+        fallbackTotalQuota > 0L -> "${QuotaStats.formatCompact((fallbackTotalQuota - usedTokens).coerceAtLeast(0L))} left"
+        else -> "${QuotaStats.formatCompact(usedTokens)} used"
     }
 }
 
@@ -133,6 +170,7 @@ data class AppSettings(
     val activeProfileId: String = "",
     val freeModelsOnly: Boolean = false,
     val thinkMode: Boolean = false,
+    val thinkLevel: ThinkLevel = ThinkLevel.OFF,
     val replyDelaySeconds: Int = 0,
     val autoQueueDelayedReply: Boolean = false,
     val imageProvider: String = IMAGE_PROVIDER_HF,
@@ -140,10 +178,16 @@ data class AppSettings(
     val cloudflareAccountId: String = "",
     val cloudflareApiToken: String = "",
     val customImageModel: String = "",
+    val useCloudMic: Boolean = false,
+    val useCloudTts: Boolean = false,
+    val ttsLanguage: String = "hi-IN",
+    val ttsSpeed: Float = 1.0f,
     val ttsBaseUrl: String = "",
     val ttsApiKey: String = "",
     val ttsModel: String = "tts-1",
-    val ttsVoice: String = "alloy"
+    val ttsVoice: String = "alloy",
+    val searchProviderUrl: String = "",
+    val searchApiKey: String = ""
 ) {
     fun parsedOwnHandles(): List<String> =
         ownHandles.split(",", "\n")
@@ -186,6 +230,7 @@ data class AppSettings(
             IMAGE_PROVIDER_OPENAI to "OpenAI-Compatible"
         )
         val REPLY_DELAY_OPTIONS = listOf(0, 10, 15, 30, 60, 120)
+        val TTS_LANGUAGES = listOf("hi-IN" to "Hindi (hi-IN)", "en-IN" to "English (en-IN)")
 
         fun formatDelayLabel(seconds: Int): String = when (seconds) {
             0 -> "Instant (0s)"
@@ -265,6 +310,12 @@ data class ChatMessage(
     val audioPath: String = "",
     val usedModel: String = "",
     val usedProvider: String = "",
+    val modeTag: String = "",
+    val errorText: String = "",
+    val failedPrompt: String = "",
+    val sources: List<WebSearchSource> = emptyList(),
+    val warningTag: String = "",
+    val isStreaming: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -275,6 +326,8 @@ data class AiChatResult(
     val remoteQuota: RemoteQuotaSnapshot? = null,
     val usedModel: String = "",
     val usedProvider: String = "",
+    val sources: List<WebSearchSource> = emptyList(),
+    val warningTag: String = "",
     val error: String? = null
 )
 

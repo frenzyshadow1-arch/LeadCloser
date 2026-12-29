@@ -175,6 +175,7 @@ import com.leadcloser.app.ProviderProfile
 import com.leadcloser.app.QuotaStats
 import com.leadcloser.app.RemoteQuotaSnapshot
 import com.leadcloser.app.SupportedPlatforms
+import com.leadcloser.app.ThinkLevel
 import com.leadcloser.app.VoiceGenClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -204,9 +205,9 @@ private enum class SettingsSection(val label: String) {
     AUTOMATION("Automation & Test")
 }
 
-private val BronzeDividerColor = Bronze.copy(alpha = 0.25f)
-private val SuccessGreen = Color(0xFF2E7D32)
-private val SuccessGreenSoft = Color(0xFFE4F2E7)
+internal val BronzeDividerColor = Bronze.copy(alpha = 0.25f)
+internal val SuccessGreen = Color(0xFF2E7D32)
+internal val SuccessGreenSoft = Color(0xFFE4F2E7)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -230,6 +231,7 @@ fun LeadCloserApp() {
     val pendingReplies by DirectReplyManager.pendingRepliesFlow.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var requestedSettingsSection by remember { mutableStateOf<SettingsSection?>(null) }
     var listenerEnabled by remember { mutableStateOf(LeadNotificationListener.isPermissionEnabled(context)) }
     var chatDraft by remember { mutableStateOf("") }
 
@@ -327,9 +329,15 @@ fun LeadCloserApp() {
                     val enabled = act.value.equals("true", ignoreCase = true) ||
                         act.value.equals("on", ignoreCase = true) ||
                         act.value == "1"
-                    current = current.copy(thinkMode = enabled)
+                    val lvl = when (act.value.lowercase(Locale.US)) {
+                        "low" -> ThinkLevel.LOW
+                        "med", "medium" -> ThinkLevel.MED
+                        "high" -> ThinkLevel.HIGH
+                        else -> if (enabled) ThinkLevel.MED else ThinkLevel.OFF
+                    }
+                    current = current.copy(thinkMode = lvl != ThinkLevel.OFF, thinkLevel = lvl)
                     settingsChanged = true
-                    appliedLabels.add("Think Mode ${if (enabled) "ON" else "OFF"}")
+                    appliedLabels.add("Think: ${lvl.label}")
                 }
                 "set_model" -> if (act.value.isNotBlank()) {
                     current = current.copy(model = act.value.trim())
@@ -401,11 +409,12 @@ fun LeadCloserApp() {
     }
     val activeProfileQuota = profileQuotas[settings.activeProfileKey()]
     val quotaPillText = when {
-        activeProfileQuota != null -> activeProfileQuota.smartPillLabel()
+        activeProfileQuota != null -> activeProfileQuota.smartPillLabel(quota.totalQuota)
         remoteQuota?.balanceLabel?.isNotBlank() == true -> remoteQuota!!.balanceLabel
         remoteQuota?.remainingTokens != null -> "${QuotaStats.formatCompact(remoteQuota!!.remainingTokens!!)} left"
-        remoteQuota?.remainingRequests != null -> "${remoteQuota!!.remainingRequests} rpm"
-        else -> "Used: ${QuotaStats.formatCompact(quota.usedTokens)}"
+        remoteQuota?.remainingRequests != null -> "${remoteQuota!!.remainingRequests} req left"
+        quota.totalQuota > 0L -> "${QuotaStats.formatCompact(quota.remainingTokens)} left"
+        else -> "${QuotaStats.formatCompact(quota.usedTokens)} used"
     }
     val lowQuota = quota.isLowQuota && activeProfileQuota?.hasRemoteLimit() != true && remoteQuota?.isAutoDetected != true
 
@@ -462,6 +471,10 @@ fun LeadCloserApp() {
                 },
                 actions = {
                     Surface(
+                        onClick = {
+                            requestedSettingsSection = SettingsSection.QUOTA
+                            selectedTab = AppTab.SETTINGS.ordinal
+                        },
                         color = if (lowQuota) Color(0xFFFBE9E7) else ForestGreenSoft,
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(1.dp, if (lowQuota) ErrorRed else HairlineBorder),
@@ -562,10 +575,12 @@ fun LeadCloserApp() {
                     syncedModels = syncedModels,
                     onSelectModel = { modelId ->
                         LeadStore.saveSettings(context, settings.copy(model = modelId))
-                        showMessage("Model switched to ${modelId.substringAfterLast("/")}")
                     },
-                    onToggleThinkMode = { enabled ->
-                        LeadStore.saveSettings(context, settings.copy(thinkMode = enabled))
+                    onSelectThinkLevel = { level ->
+                        LeadStore.saveSettings(
+                            context,
+                            settings.copy(thinkLevel = level, thinkMode = level != ThinkLevel.OFF)
+                        )
                     },
                     onApplyActions = ::applySmartActions,
                     onShareImage = { path ->
@@ -576,9 +591,7 @@ fun LeadCloserApp() {
                     onCopy = { text -> copyText("AI reply", text) },
                     onClear = {
                         LeadStore.clearChat(context)
-                        showMessage("Chat cleared")
-                    },
-                    onNotify = ::showMessage
+                    }
                 )
 
                 AppTab.LIBRARY -> LibraryScreen(
@@ -595,6 +608,8 @@ fun LeadCloserApp() {
                     quota = quota,
                     remoteQuota = remoteQuota,
                     isListenerActive = listenerConnected || listenerEnabled,
+                    requestedSection = requestedSettingsSection,
+                    onRequestedSectionHandled = { requestedSettingsSection = null },
                     onSaveSettings = { updated ->
                         LeadStore.saveSettings(context, updated)
                     },
@@ -1092,1057 +1107,6 @@ private fun FollowUpScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ChatScreen(
-    messages: List<ChatMessage>,
-    draft: String,
-    onDraftChange: (String) -> Unit,
-    settings: AppSettings,
-    syncedModels: List<ModelInfo>,
-    onSelectModel: (String) -> Unit,
-    onToggleThinkMode: (Boolean) -> Unit,
-    onApplyActions: (List<AppAction>) -> Pair<List<String>, List<AppAction>>,
-    onShareImage: (String) -> Unit,
-    onViewLibrary: () -> Unit,
-    onCopy: (String) -> Unit,
-    onClear: () -> Unit,
-    onNotify: (String) -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
-
-    var isSending by remember { mutableStateOf(false) }
-    var isGeneratingPhoto by remember { mutableStateOf(false) }
-    var modelMenuExpanded by remember { mutableStateOf(false) }
-
-    val playingAudioPath by VoiceGenClient.playingPathFlow.collectAsState()
-    var generatingVoiceForId by remember { mutableStateOf<String?>(null) }
-
-    var plusMenuExpanded by remember { mutableStateOf(false) }
-    var deepResearchMode by remember { mutableStateOf(false) }
-    var planMode by remember { mutableStateOf(false) }
-    var demoHtmlMode by remember { mutableStateOf(false) }
-    var previewHtml by remember { mutableStateOf<String?>(null) }
-    var isRecordingMic by remember { mutableStateOf(false) }
-    var isTranscribingMic by remember { mutableStateOf(false) }
-
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            CloudMicRecorder.start(context)
-                .onSuccess {
-                    isRecordingMic = true
-                    onNotify("Recording... tap mic again to send")
-                }
-                .onFailure { onNotify("Mic error: ${it.message}") }
-        } else {
-            onNotify("Microphone permission denied")
-        }
-    }
-    var attachedImageBase64 by remember { mutableStateOf<String?>(null) }
-    var attachedImageLabel by remember { mutableStateOf("") }
-    var attachedFileText by remember { mutableStateOf<String?>(null) }
-    var attachedFileLabel by remember { mutableStateOf("") }
-
-    val chatImageLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val encoded = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-                            ?: return@runCatching null
-                        val baos = ByteArrayOutputStream()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 75, baos)
-                        bmp.recycle()
-                        Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-                    }.getOrNull()
-                }
-                if (encoded != null) {
-                    attachedImageBase64 = encoded
-                    attachedImageLabel = "Photo attached"
-                    onNotify("Photo attached to chat")
-                } else {
-                    onNotify("Could not read selected photo")
-                }
-            }
-        }
-    }
-
-    val chatFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val fileText = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                            it.readText().take(6_000)
-                        }
-                    }.getOrNull()
-                }
-                if (!fileText.isNullOrBlank()) {
-                    attachedFileText = fileText
-                    attachedFileLabel = "Doc attached (${fileText.length} chars)"
-                    onNotify("Document attached to chat")
-                } else {
-                    onNotify("Could not read text from file")
-                }
-            }
-        }
-    }
-
-    val pickerModels = remember(syncedModels, settings.model) {
-        val activeKey = settings.activeProfileKey()
-        val autoItem = ModelInfo(
-            id = AppSettings.AUTO_MODEL_ID,
-            owner = "Smart",
-            isFree = true,
-            accessStatus = ModelAccessStatus.WORKING
-        )
-        val activeModels = syncedModels
-            .filter { it.profileKey == activeKey || it.profileKey.isBlank() }
-            .sortedWith(
-                compareByDescending<ModelInfo> { it.accessStatus == ModelAccessStatus.WORKING }
-                    .thenBy { it.id.lowercase(Locale.US) }
-            )
-        listOf(autoItem) + activeModels.filterNot { it.id == AppSettings.AUTO_MODEL_ID }
-    }
-
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
-        }
-    }
-
-    fun sendMessage(overrideText: String? = null) {
-        val text = (overrideText ?: draft).trim()
-        if ((text.isEmpty() && attachedImageBase64 == null && attachedFileText == null) || isSending) return
-        if (settings.apiBaseUrl.isBlank()) {
-            onNotify("Configure API Base URL in Settings → AI & Models")
-            return
-        }
-
-        val displayMsg = buildString {
-            if (planMode) append("[Plan Mode] ")
-            if (deepResearchMode) append("[Deep Research] ")
-            if (attachedImageLabel.isNotBlank()) append("[$attachedImageLabel] ")
-            if (attachedFileLabel.isNotBlank()) append("[$attachedFileLabel] ")
-            append(text.ifBlank { "Analyze attached item." })
-        }
-
-        val userMsg = ChatMessage(
-            id = UUID.randomUUID().toString(),
-            role = "user",
-            content = displayMsg
-        )
-        val imgB64 = attachedImageBase64
-        val docText = attachedFileText
-        val useDeepResearch = deepResearchMode
-        val usePlanMode = planMode
-        val useDemoHtmlMode = demoHtmlMode
-
-        attachedImageBase64 = null
-        attachedImageLabel = ""
-        attachedFileText = null
-        attachedFileLabel = ""
-
-        LeadStore.appendChatMessage(context, userMsg)
-        onDraftChange("")
-        isSending = true
-
-        val conversationSnapshot = messages + userMsg
-        val activeSettings = LeadStore.loadSettings(context)
-        scope.launch {
-            val result = AiClient.chat(
-                settings = activeSettings,
-                conversation = conversationSnapshot,
-                enableThinking = activeSettings.thinkMode,
-                deepResearch = useDeepResearch,
-                planMode = usePlanMode,
-                demoHtmlMode = useDemoHtmlMode,
-                attachedImageBase64 = imgB64,
-                attachedFileText = docText,
-                context = context
-            )
-            if (result.remoteQuota != null) {
-                LeadStore.saveRemoteQuota(context, result.remoteQuota)
-            }
-            if (result.usage.totalTokens > 0) {
-                LeadStore.recordTokenUsage(context, result.usage.totalTokens)
-            }
-            isSending = false
-            if (result.error != null) {
-                onNotify("Chat error: ${result.error}")
-            } else {
-                val (applied, photoActions) = if (result.actions.isNotEmpty()) {
-                    onApplyActions(result.actions)
-                } else emptyList<String>() to emptyList<AppAction>()
-
-                LeadStore.appendChatMessage(
-                    context,
-                    ChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        role = "assistant",
-                        content = result.content.ifBlank {
-                            if (applied.isNotEmpty()) "Done! Action applied." else "(Empty response)"
-                        },
-                        totalTokens = result.usage.totalTokens,
-                        appliedActions = applied,
-                        usedModel = result.usedModel,
-                        usedProvider = result.usedProvider
-                    )
-                )
-
-                // Execute free AI photo generation tool calls automatically
-                photoActions.forEach { photoAct ->
-                    val imgPrompt = photoAct.prompt.ifBlank { photoAct.value }
-                    val style = photoAct.style.takeIf { it in ImageGenClient.STYLES } ?: "Boutique Product"
-                    val aspect = photoAct.aspect.takeIf { it in ImageGenClient.ASPECT_OPTIONS } ?: "3:4"
-
-                    isGeneratingPhoto = true
-                    val imgResult = ImageGenClient.generateFreePhoto(
-                        context = context,
-                        prompt = imgPrompt,
-                        style = style,
-                        modelId = "flux",
-                        aspect = aspect,
-                        category = "AI Generated"
-                    )
-                    isGeneratingPhoto = false
-
-                    imgResult.onSuccess { asset ->
-                        LeadStore.appendChatMessage(
-                            context,
-                            ChatMessage(
-                                id = UUID.randomUUID().toString(),
-                                role = "assistant",
-                                content = "Generated ($style · $aspect): ${asset.prompt}",
-                                appliedActions = listOf("Saved to Library"),
-                                imagePath = asset.filePath,
-                                imageAssetId = asset.id
-                            )
-                        )
-                    }.onFailure { err ->
-                        onNotify("Photo generation failed: ${err.message}")
-                    }
-                }
-            }
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Chat Toolbar: Model Picker + Think Mode + Clear Chat
-        Surface(
-            color = CardSurface,
-            modifier = Modifier.fillMaxWidth(),
-            shadowElevation = 1.dp,
-            border = BorderStroke(1.dp, HairlineBorder)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    OutlinedButton(
-                        onClick = { modelMenuExpanded = true },
-                        shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        border = BorderStroke(1.dp, BronzeDividerColor),
-                        modifier = Modifier.height(34.dp)
-                    ) {
-                        Text(
-                            text = settings.model.substringAfterLast("/").take(18),
-                            fontSize = 11.sp,
-                            color = InkDark,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Icon(
-                            Icons.Outlined.KeyboardArrowDown,
-                            contentDescription = "Select model",
-                            tint = Bronze,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-
-                    DropdownMenu(
-                        expanded = modelMenuExpanded,
-                        onDismissRequest = { modelMenuExpanded = false },
-                        modifier = Modifier
-                            .background(CardSurface)
-                            .widthIn(min = 240.dp, max = 320.dp)
-                    ) {
-                        pickerModels.take(40).forEach { m ->
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = m.id,
-                                            fontSize = 12.sp,
-                                            color = if (m.id == settings.model) ForestGreen else InkDark,
-                                            fontWeight = if (m.id == settings.model) FontWeight.Bold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        if (m.isFree) {
-                                            Surface(color = SuccessGreenSoft, shape = RoundedCornerShape(4.dp)) {
-                                                Text(
-                                                    text = "FREE",
-                                                    color = SuccessGreen,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    modelMenuExpanded = false
-                                    onSelectModel(m.id)
-                                }
-                            )
-                        }
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = "Think", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = InkMuted)
-                    Spacer(Modifier.width(4.dp))
-                    Switch(
-                        checked = settings.thinkMode,
-                        onCheckedChange = onToggleThinkMode,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = ForestGreen
-                        )
-                    )
-                }
-
-                IconButton(
-                    onClick = onClear,
-                    enabled = messages.isNotEmpty(),
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        Icons.Outlined.DeleteOutline,
-                        contentDescription = "Clear Chat",
-                        tint = if (messages.isNotEmpty()) InkMuted else HairlineBorder,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-            }
-        }
-
-        if (isGeneratingPhoto) {
-            Surface(
-                color = BronzeSoft,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(strokeWidth = 2.dp, color = ForestGreen, modifier = Modifier.size(14.dp))
-                    Text("Generating free photo via FLUX-Free...", fontSize = 12.sp, color = InkDark)
-                }
-            }
-        }
-
-        if (messages.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(20.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Surface(
-                        color = ForestGreenSoft,
-                        shape = CircleShape,
-                        modifier = Modifier.size(56.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = ForestGreen, modifier = Modifier.size(26.dp))
-                        }
-                    }
-                    Text(
-                        text = "LeadCloser Sales AI",
-                        fontWeight = FontWeight.Bold,
-                        color = ForestGreen,
-                        fontSize = 20.sp
-                    )
-                    Text(
-                        text = "Draft Hinglish closing replies, update settings, or ask to generate free product photos.",
-                        fontSize = 13.sp,
-                        color = InkMuted
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        QuickActionChip("Handle price bargain") {
-                            sendMessage("Client bol raha hai price zyada hai. Polite aur confident Hinglish reply draft karo jo value justify kare.")
-                        }
-                        QuickActionChip("Pitch Demo + Admin") {
-                            sendMessage("Short Hinglish pitch likho jisme mera demo URL aur admin panel add-on highlight ho.")
-                        }
-                        QuickActionChip("Follow-up politely") {
-                            sendMessage("Client ne demo dekh ke reply nahi kiya. 1 polite Hinglish follow-up message draft karo.")
-                        }
-                        QuickActionChip("Update my pricing") {
-                            onDraftChange("Mera basic price 799 aur admin panel add-on 499 kar do")
-                        }
-                    }
-                }
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(messages, key = { it.id }) { msg ->
-                    ChatBubble(
-                        message = msg,
-                        isGeneratingVoice = generatingVoiceForId == msg.id,
-                        isPlayingAudio = msg.audioPath.isNotBlank() && playingAudioPath == msg.audioPath,
-                        onCopy = { onCopy(msg.content) },
-                        onShareImage = { onShareImage(msg.imagePath) },
-                        onViewLibrary = onViewLibrary,
-                        onGenerateVoice = {
-                            if (generatingVoiceForId == null) {
-                                generatingVoiceForId = msg.id
-                                scope.launch {
-                                    VoiceGenClient.generateVoiceNote(context, msg.content, LeadStore.loadSettings(context))
-                                        .onSuccess { vr ->
-                                            LeadStore.attachAudioToMessage(context, msg.id, vr.filePath)
-                                            onNotify("Voice ready (${vr.source})")
-                                        }
-                                        .onFailure { err ->
-                                            onNotify("Voice failed: ${err.message}")
-                                        }
-                                    generatingVoiceForId = null
-                                }
-                            }
-                        },
-                        onTogglePlayAudio = {
-                            VoiceGenClient.togglePlay(msg.audioPath) { err -> onNotify(err) }
-                        },
-                        onShareAudio = {
-                            VoiceGenClient.shareAudio(context, msg.audioPath)
-                                .onFailure { err -> onNotify("Share audio failed: ${err.message}") }
-                        },
-                        onPreviewHtml = { html -> previewHtml = html }
-                    )
-                }
-            }
-        }
-
-        previewHtml?.let { htmlToPreview ->
-            DemoPreviewDialog(
-                html = htmlToPreview,
-                onDismiss = { previewHtml = null },
-                onAutoFix = { issueSummary ->
-                    previewHtml = null
-                    sendMessage("Fix these issues in the demo HTML and output the updated complete <!DOCTYPE html>:\n$issueSummary")
-                },
-                onNotify = onNotify
-            )
-        }
-
-        // Rounded Pill Input Bar + Left '+' Upload/Mode Button + Circular Send Button
-        Surface(color = WarmIvory, modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                if (deepResearchMode || attachedImageLabel.isNotBlank() || attachedFileLabel.isNotBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (deepResearchMode) {
-                            FilterChip(
-                                selected = true,
-                                onClick = { deepResearchMode = false },
-                                leadingIcon = { Icon(Icons.Outlined.Psychology, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Off", modifier = Modifier.size(14.dp)) },
-                                label = { Text("Deep Research", fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = ForestGreenSoft,
-                                    selectedLabelColor = ForestGreen
-                                )
-                            )
-                        }
-                        if (attachedImageLabel.isNotBlank()) {
-                            FilterChip(
-                                selected = true,
-                                onClick = {
-                                    attachedImageBase64 = null
-                                    attachedImageLabel = ""
-                                },
-                                leadingIcon = { Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp)) },
-                                label = { Text(attachedImageLabel, fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BronzeSoft,
-                                    selectedLabelColor = InkDark
-                                )
-                            )
-                        }
-                        if (attachedFileLabel.isNotBlank()) {
-                            FilterChip(
-                                selected = true,
-                                onClick = {
-                                    attachedFileText = null
-                                    attachedFileLabel = ""
-                                },
-                                leadingIcon = { Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(15.dp)) },
-                                trailingIcon = { Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(14.dp)) },
-                                label = { Text(attachedFileLabel, fontSize = 11.sp) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BronzeSoft,
-                                    selectedLabelColor = InkDark
-                                )
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box {
-                        Surface(
-                            onClick = { plusMenuExpanded = true },
-                            shape = CircleShape,
-                            color = CardSurface,
-                            border = BorderStroke(1.dp, BronzeDividerColor),
-                            modifier = Modifier.size(44.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Outlined.Add, contentDescription = "Upload or mode", tint = ForestGreen, modifier = Modifier.size(22.dp))
-                            }
-                        }
-
-                        DropdownMenu(
-                            expanded = plusMenuExpanded,
-                            onDismissRequest = { plusMenuExpanded = false },
-                            modifier = Modifier.background(CardSurface)
-                        ) {
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, tint = ForestGreen) },
-                                text = { Text("Upload Photo", fontSize = 13.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    chatImageLauncher.launch("image/*")
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.Description, contentDescription = null, tint = Bronze) },
-                                text = { Text("Upload Text / Doc", fontSize = 13.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    chatFileLauncher.launch("text/*")
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.Link, contentDescription = null, tint = ForestGreen) },
-                                text = { Text(if (demoHtmlMode) "Turn Off Demo Website" else "Demo Website (HTML)", fontSize = 13.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    demoHtmlMode = !demoHtmlMode
-                                    onNotify(if (demoHtmlMode) "Demo Website Mode ON" else "Demo Website Mode OFF")
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.BusinessCenter, contentDescription = null, tint = Bronze) },
-                                text = { Text("Template: Boutique / Menu / Gym", fontSize = 12.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    demoHtmlMode = true
-                                    onDraftChange("Build a premium mobile-first Boutique Store demo website with Hero, Catalog grid, Pricing, and WhatsApp CTA button.")
-                                    onNotify("Demo template loaded — edit name or tap Send")
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Bronze) },
-                                text = { Text(if (planMode) "Turn Off Plan Mode" else "Plan Mode (Best Effort)", fontSize = 13.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    planMode = !planMode
-                                    onNotify(if (planMode) "Plan Mode ON (Best Effort)" else "Plan Mode OFF")
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.Psychology, contentDescription = null, tint = ForestGreen) },
-                                text = { Text(if (deepResearchMode) "Turn Off Deep Research" else "Deep Research Mode", fontSize = 13.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    deepResearchMode = !deepResearchMode
-                                    onNotify(if (deepResearchMode) "Deep Research ON" else "Deep Research OFF")
-                                }
-                            )
-                            DropdownMenuItem(
-                                leadingIcon = { Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Bronze) },
-                                text = { Text("Generate Free Photo", fontSize = 13.sp) },
-                                onClick = {
-                                    plusMenuExpanded = false
-                                    onDraftChange("Ek royal blue chanderi kurti ki boutique product photo bana do")
-                                }
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.width(8.dp))
-
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = onDraftChange,
-                        placeholder = { Text(if (deepResearchMode) "Ask for deep research..." else "Ask AI or tap + to upload...", fontSize = 14.sp) },
-                        shape = RoundedCornerShape(28.dp),
-                        maxLines = 4,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = CardSurface,
-                            unfocusedContainerColor = CardSurface,
-                            focusedBorderColor = ForestGreen,
-                            unfocusedBorderColor = HairlineBorder
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    Spacer(Modifier.width(8.dp))
-
-                    Surface(
-                        onClick = {
-                            if (isTranscribingMic) return@Surface
-                            if (isRecordingMic) {
-                                isRecordingMic = false
-                                val file = CloudMicRecorder.stopAndGetFile()
-                                if (file == null) {
-                                    onNotify("Recording too short")
-                                    return@Surface
-                                }
-                                isTranscribingMic = true
-                                onNotify("Transcribing via Cloud...")
-                                scope.launch {
-                                    CloudMicRecorder.transcribe(context, file, LeadStore.loadSettings(context))
-                                        .onSuccess { transcript ->
-                                            onDraftChange(if (draft.isBlank()) transcript else "$draft $transcript")
-                                            onNotify("Voice transcribed")
-                                        }
-                                        .onFailure { err ->
-                                            onNotify("Cloud Mic failed: ${err.message}")
-                                        }
-                                    isTranscribingMic = false
-                                }
-                            } else {
-                                val granted = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (granted) {
-                                    CloudMicRecorder.start(context)
-                                        .onSuccess {
-                                            isRecordingMic = true
-                                            onNotify("Recording... tap mic again to stop")
-                                        }
-                                        .onFailure { onNotify("Mic error: ${it.message}") }
-                                } else {
-                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
-                            }
-                        },
-                        shape = CircleShape,
-                        color = when {
-                            isRecordingMic -> ErrorRed
-                            isTranscribingMic -> BronzeSoft
-                            else -> CardSurface
-                        },
-                        border = BorderStroke(1.dp, if (isRecordingMic) ErrorRed else BronzeDividerColor),
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (isTranscribingMic) {
-                                CircularProgressIndicator(color = ForestGreen, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                            } else {
-                                Icon(
-                                    imageVector = if (isRecordingMic) Icons.Outlined.Stop else Icons.Outlined.GraphicEq,
-                                    contentDescription = "Cloud Mic",
-                                    tint = if (isRecordingMic) Color.White else ForestGreen,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.width(6.dp))
-
-                    val canSend = !isSending && (draft.isNotBlank() || attachedImageBase64 != null || attachedFileText != null)
-                    Surface(
-                        onClick = { sendMessage() },
-                        enabled = canSend,
-                        shape = CircleShape,
-                        color = if (canSend) ForestGreen else HairlineBorder,
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (isSending) {
-                                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
-                            } else {
-                                Icon(Icons.AutoMirrored.Outlined.Send, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickActionChip(label: String, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = CardSurface,
-        border = BorderStroke(1.dp, BronzeDividerColor),
-        shadowElevation = 1.dp
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = ForestGreen,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-        )
-    }
-}
-
-private fun formatBasicMarkdown(text: String): AnnotatedString = buildAnnotatedString {
-    val normalized = text
-        .replace(Regex("(?m)^\\s*[-*]\\s+"), "• ")
-    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`)")
-    var cursor = 0
-    tokenRegex.findAll(normalized).forEach { match ->
-        if (match.range.first > cursor) {
-            append(normalized.substring(cursor, match.range.first))
-        }
-        val token = match.value
-        when {
-            token.startsWith("**") && token.endsWith("**") && token.length > 4 -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                    append(token.substring(2, token.length - 2))
-                }
-            }
-            token.startsWith("`") && token.endsWith("`") && token.length > 2 -> {
-                withStyle(
-                    SpanStyle(
-                        fontFamily = FontFamily.Monospace,
-                        background = SoftSand
-                    )
-                ) {
-                    append(token.substring(1, token.length - 1))
-                }
-            }
-            else -> append(token)
-        }
-        cursor = match.range.last + 1
-    }
-    if (cursor < normalized.length) {
-        append(normalized.substring(cursor))
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ChatBubble(
-    message: ChatMessage,
-    isGeneratingVoice: Boolean,
-    isPlayingAudio: Boolean,
-    onCopy: () -> Unit,
-    onShareImage: () -> Unit,
-    onViewLibrary: () -> Unit,
-    onGenerateVoice: () -> Unit,
-    onTogglePlayAudio: () -> Unit,
-    onShareAudio: () -> Unit,
-    onPreviewHtml: (String) -> Unit = {}
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val isUser = message.role == "user"
-    val extractedHtml = remember(message.content, isUser) {
-        if (isUser) null else DemoHtmlTools.extractHtmlFromMessage(message.content)
-    }
-    val auditReport = remember(extractedHtml) {
-        extractedHtml?.let { DemoHtmlTools.auditHtml(it) }
-    }
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
-    ) {
-        Surface(
-            color = if (isUser) ForestGreen else CardSurface,
-            shadowElevation = if (isUser) 0.dp else 1.dp,
-            shape = RoundedCornerShape(
-                topStart = 14.dp,
-                topEnd = 14.dp,
-                bottomStart = if (isUser) 14.dp else 4.dp,
-                bottomEnd = if (isUser) 4.dp else 14.dp
-            ),
-            border = if (isUser) null else BorderStroke(1.dp, HairlineBorder),
-            modifier = Modifier
-                .padding(
-                    start = if (isUser) 44.dp else 0.dp,
-                    end = if (isUser) 0.dp else 20.dp
-                )
-                .widthIn(max = 330.dp)
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                if (extractedHtml != null && auditReport != null) {
-                    val scoreBg = if (auditReport.score >= 80) SuccessGreenSoft else BronzeSoft
-                    val scoreFg = if (auditReport.score >= 80) SuccessGreen else Bronze
-                    Surface(
-                        color = WarmIvory,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, BronzeDividerColor),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Demo Website (.html)", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = ForestGreen)
-                                Surface(color = scoreBg, shape = RoundedCornerShape(999.dp)) {
-                                    Text(
-                                        text = "Score ${auditReport.score}/100",
-                                        color = scoreFg,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Button(
-                                    onClick = { onPreviewHtml(extractedHtml) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) { Text("Preview", fontSize = 11.sp) }
-                                OutlinedButton(
-                                    onClick = {
-                                        scope.launch {
-                                            DemoHtmlTools.saveToDownloads(context, extractedHtml)
-                                        }
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    border = BorderStroke(1.dp, Bronze),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) { Text("Save", fontSize = 11.sp, color = InkDark) }
-                                OutlinedButton(
-                                    onClick = { DemoHtmlTools.shareHtml(context, extractedHtml) },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    border = BorderStroke(1.dp, HairlineBorder),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) { Text("Share", fontSize = 11.sp, color = InkDark) }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-                if (message.imagePath.isNotBlank()) {
-                    LocalFileImage(
-                        filePath = message.imagePath,
-                        contentDescription = message.content,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(230.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
-                SelectionContainer {
-                    if (isUser) {
-                        Text(
-                            text = message.content,
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp
-                        )
-                    } else {
-                        Text(
-                            text = remember(message.content) { formatBasicMarkdown(message.content) },
-                            color = InkDark,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp
-                        )
-                    }
-                }
-                if (message.audioPath.isNotBlank()) {
-                    Spacer(Modifier.height(8.dp))
-                    Surface(
-                        color = ForestGreenSoft,
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            IconButton(onClick = onTogglePlayAudio, modifier = Modifier.size(28.dp)) {
-                                Icon(
-                                    imageVector = if (isPlayingAudio) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
-                                    contentDescription = if (isPlayingAudio) "Stop" else "Play",
-                                    tint = ForestGreen,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Text(
-                                text = if (isPlayingAudio) "Playing voice..." else "Voice note ready",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = ForestGreen,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(
-                                onClick = onShareAudio,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(26.dp)
-                            ) {
-                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(13.dp))
-                                Spacer(Modifier.width(3.dp))
-                                Text("Share", fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-                if (message.imagePath.isNotBlank()) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = onShareImage,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Share", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = onViewLibrary,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            border = BorderStroke(1.dp, Bronze),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text("View in Library", fontSize = 12.sp, color = InkDark)
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!isUser) {
-            if (message.appliedActions.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(top = 4.dp, start = 4.dp)
-                ) {
-                    message.appliedActions.forEach { label ->
-                        Surface(
-                            color = SuccessGreenSoft,
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(1.dp, SuccessGreen.copy(alpha = 0.25f))
-                        ) {
-                            Text(
-                                text = "Applied: $label",
-                                color = SuccessGreen,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                }
-            }
-            FlowRow(
-                verticalArrangement = Arrangement.Center,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = 2.dp, start = 4.dp)
-            ) {
-                TextButton(
-                    onClick = onCopy,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(26.dp)
-                ) {
-                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Copy", fontSize = 11.sp)
-                }
-                TextButton(
-                    onClick = onGenerateVoice,
-                    enabled = !isGeneratingVoice,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(26.dp)
-                ) {
-                    if (isGeneratingVoice) {
-                        CircularProgressIndicator(strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
-                    } else {
-                        Icon(Icons.Outlined.GraphicEq, contentDescription = null, modifier = Modifier.size(13.dp))
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (isGeneratingVoice) "Making..." else "Voice", fontSize = 11.sp)
-                }
-                if (message.totalTokens > 0) {
-                    Text(text = "${message.totalTokens} tokens", fontSize = 11.sp, color = InkMuted, modifier = Modifier.padding(top = 5.dp))
-                }
-                if (message.usedProvider.isNotBlank() || message.usedModel.isNotBlank()) {
-                    val tag = listOfNotNull(
-                        message.usedProvider.takeIf { it.isNotBlank() },
-                        message.usedModel.substringAfterLast("/").take(14).takeIf { it.isNotBlank() }
-                    ).joinToString(" · ")
-                    Text(text = tag, fontSize = 10.sp, color = Bronze, modifier = Modifier.padding(top = 6.dp))
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun LibraryScreen(
     assets: List<MediaAsset>,
@@ -2567,7 +1531,7 @@ private fun MediaAssetCard(
 }
 
 @Composable
-private fun LocalFileImage(
+internal fun LocalFileImage(
     filePath: String,
     contentDescription: String,
     modifier: Modifier = Modifier
@@ -2616,6 +1580,8 @@ private fun SettingsScreen(
     quota: QuotaStats,
     remoteQuota: RemoteQuotaSnapshot?,
     isListenerActive: Boolean,
+    requestedSection: SettingsSection? = null,
+    onRequestedSectionHandled: () -> Unit = {},
     onSaveSettings: (AppSettings) -> Unit,
     onNotify: (String) -> Unit,
     onSampleLeadSaved: () -> Unit
@@ -2624,6 +1590,13 @@ private fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var activeSection by remember { mutableStateOf(SettingsSection.AI_MODELS) }
+
+    LaunchedEffect(requestedSection) {
+        if (requestedSection != null) {
+            activeSection = requestedSection
+            onRequestedSectionHandled()
+        }
+    }
 
     var profileName by remember { mutableStateOf("") }
     var apiBaseUrl by remember(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
@@ -2653,10 +1626,17 @@ private fun SettingsScreen(
     var verifyJob by remember { mutableStateOf<Job?>(null) }
     var verifyProgress by remember { mutableStateOf("") }
 
+    var useCloudMic by remember(settings.useCloudMic) { mutableStateOf(settings.useCloudMic) }
+    var useCloudTts by remember(settings.useCloudTts) { mutableStateOf(settings.useCloudTts) }
+    var ttsLanguage by remember(settings.ttsLanguage) { mutableStateOf(settings.ttsLanguage.ifBlank { "hi-IN" }) }
+    var ttsSpeed by remember(settings.ttsSpeed) { mutableStateOf(settings.ttsSpeed.coerceIn(0.85f, 1.2f)) }
     var ttsBaseUrl by remember(settings.ttsBaseUrl) { mutableStateOf(settings.ttsBaseUrl) }
     var ttsApiKey by remember(settings.ttsApiKey) { mutableStateOf(settings.ttsApiKey) }
     var ttsModel by remember(settings.ttsModel) { mutableStateOf(settings.ttsModel) }
     var ttsVoice by remember(settings.ttsVoice) { mutableStateOf(settings.ttsVoice) }
+    var searchProviderUrl by remember(settings.searchProviderUrl) { mutableStateOf(settings.searchProviderUrl) }
+    var searchApiKey by remember(settings.searchApiKey) { mutableStateOf(settings.searchApiKey) }
+    var showSearchKey by remember { mutableStateOf(false) }
 
     var showImportDialog by remember { mutableStateOf(false) }
     var importJsonText by remember { mutableStateOf("") }
@@ -2689,10 +1669,16 @@ private fun SettingsScreen(
             cloudflareAccountId = cloudflareAccountId.trim(),
             cloudflareApiToken = cloudflareApiToken.trim(),
             customImageModel = customImageModel.trim(),
+            useCloudMic = useCloudMic,
+            useCloudTts = useCloudTts,
+            ttsLanguage = ttsLanguage.ifBlank { "hi-IN" },
+            ttsSpeed = ttsSpeed.coerceIn(0.85f, 1.2f),
             ttsBaseUrl = ttsBaseUrl.trim(),
             ttsApiKey = ttsApiKey.trim(),
             ttsModel = ttsModel.trim().ifEmpty { "tts-1" },
-            ttsVoice = ttsVoice.trim().ifEmpty { "alloy" }
+            ttsVoice = ttsVoice.trim().ifEmpty { "alloy" },
+            searchProviderUrl = searchProviderUrl.trim(),
+            searchApiKey = searchApiKey.trim()
         )
     }
 
@@ -3334,6 +2320,138 @@ private fun SettingsScreen(
                             }
                         }
                     }
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Voice & Mic (Device Default)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Text(
+                                text = "Uses free on-device Android SpeechRecognizer & TextToSpeech by default (Devanagari-safe). Enable cloud only if your gateway supports it.",
+                                fontSize = 11.sp,
+                                color = InkMuted
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                AppSettings.TTS_LANGUAGES.forEach { (tag, label) ->
+                                    FilterChip(
+                                        selected = ttsLanguage == tag,
+                                        onClick = {
+                                            ttsLanguage = tag
+                                            onSaveSettings(buildCurrentSettings().copy(ttsLanguage = tag))
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ForestGreen,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Speed:", fontSize = 12.sp, color = InkDark)
+                                listOf(0.85f, 1.0f, 1.15f, 1.2f).forEach { spd ->
+                                    val selected = kotlin.math.abs(ttsSpeed - spd) < 0.03f
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            ttsSpeed = spd
+                                            onSaveSettings(buildCurrentSettings().copy(ttsSpeed = spd))
+                                        },
+                                        label = { Text("${spd}x", fontSize = 11.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Bronze,
+                                            selectedLabelColor = Color.White
+                                        )
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Optional Cloud TTS (/audio/speech)", fontSize = 12.sp, color = InkDark, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = useCloudTts,
+                                    onCheckedChange = { checked ->
+                                        useCloudTts = checked
+                                        onSaveSettings(buildCurrentSettings().copy(useCloudTts = checked))
+                                    },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Optional Cloud Mic (Whisper)", fontSize = 12.sp, color = InkDark, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = useCloudMic,
+                                    onCheckedChange = { checked ->
+                                        useCloudMic = checked
+                                        onSaveSettings(buildCurrentSettings().copy(useCloudMic = checked))
+                                    },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
+                                )
+                            }
+                        }
+                    }
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Web Search API (Deep Research)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Text(
+                                text = "Optional JSON search endpoint (SearXNG / Serper / Tavily / Brave). Leave blank for honest best-effort fallback.",
+                                fontSize = 11.sp,
+                                color = InkMuted
+                            )
+                            OutlinedTextField(
+                                value = searchProviderUrl,
+                                onValueChange = { searchProviderUrl = it },
+                                label = { Text("Search Provider URL") },
+                                placeholder = { Text("https://api.tavily.com/search") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = searchApiKey,
+                                onValueChange = { searchApiKey = it },
+                                label = { Text("Search API Key (optional)") },
+                                singleLine = true,
+                                visualTransformation = if (showSearchKey) VisualTransformation.None else PasswordVisualTransformation(),
+                                trailingIcon = {
+                                    TextButton(onClick = { showSearchKey = !showSearchKey }) {
+                                        Text(if (showSearchKey) "Hide" else "Show", fontSize = 12.sp)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    onSaveSettings(buildCurrentSettings())
+                                    onNotify("Search & voice settings saved")
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                            ) {
+                                Text("Save Voice & Search Settings")
+                            }
+                        }
+                    }
                 }
 
                 SettingsSection.QUOTA -> {
@@ -3355,12 +2473,17 @@ private fun SettingsScreen(
                                         Text("Auto-Detected", color = SuccessGreen, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
                                     }
                                 } else {
-                                    Text(
-                                        text = "${QuotaStats.formatCompact(quota.remainingTokens)} left",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                        color = if (quota.isLowQuota) ErrorRed else Bronze
-                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Surface(color = BronzeSoft, shape = RoundedCornerShape(999.dp)) {
+                                            Text("Local", color = Bronze, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp))
+                                        }
+                                        Text(
+                                            text = "${QuotaStats.formatCompact(quota.remainingTokens)} left",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = if (quota.isLowQuota) ErrorRed else Bronze
+                                        )
+                                    }
                                 }
                             }
 
@@ -3791,195 +2914,3 @@ private fun EmptyStateCard(title: String, subtitle: String) {
     }
 }
 
-@Composable
-private fun DemoPreviewDialog(
-    html: String,
-    onDismiss: () -> Unit,
-    onAutoFix: (String) -> Unit,
-    onNotify: (String) -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val audit = remember(html) { DemoHtmlTools.auditHtml(html) }
-
-    var showCode by remember { mutableStateOf(false) }
-    var jsErrors by remember { mutableStateOf<List<String>>(emptyList()) }
-    var layoutStatus by remember { mutableStateOf("Inspecting...") }
-
-    val allIssues = remember(audit, jsErrors, layoutStatus) {
-        buildList {
-            addAll(audit.issues)
-            jsErrors.forEach { add("JS Error: $it") }
-            if (layoutStatus.startsWith("Overflow")) add(layoutStatus)
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = WarmIvory,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Demo Preview", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = ForestGreen)
-                Surface(
-                    color = if (audit.score >= 80 && allIssues.isEmpty()) SuccessGreenSoft else BronzeSoft,
-                    shape = RoundedCornerShape(999.dp)
-                ) {
-                    Text(
-                        text = "${audit.score}/100",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (audit.score >= 80 && allIssues.isEmpty()) SuccessGreen else Bronze,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = !showCode,
-                        onClick = { showCode = false },
-                        label = { Text("Preview", fontSize = 11.sp) }
-                    )
-                    FilterChip(
-                        selected = showCode,
-                        onClick = { showCode = true },
-                        label = { Text("Code", fontSize = 11.sp) }
-                    )
-                    Text(
-                        text = layoutStatus,
-                        fontSize = 10.sp,
-                        color = InkMuted,
-                        modifier = Modifier.align(Alignment.CenterVertically).padding(start = 4.dp)
-                    )
-                }
-
-                if (showCode) {
-                    Surface(
-                        color = CardSurface,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, HairlineBorder),
-                        modifier = Modifier.fillMaxWidth().height(320.dp)
-                    ) {
-                        SelectionContainer {
-                            Text(
-                                text = html,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = InkDark,
-                                modifier = Modifier.verticalScroll(rememberScrollState()).padding(8.dp)
-                            )
-                        }
-                    }
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, HairlineBorder),
-                        modifier = Modifier.fillMaxWidth().height(320.dp)
-                    ) {
-                        AndroidView(
-                            factory = { ctx ->
-                                WebView(ctx).apply {
-                                    settings.javaScriptEnabled = true
-                                    settings.allowFileAccess = false
-                                    settings.domStorageEnabled = true
-                                    webChromeClient = object : WebChromeClient() {
-                                        override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
-                                            if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                                                jsErrors = (jsErrors + msg.message().take(80)).distinct().take(3)
-                                            }
-                                            return true
-                                        }
-                                    }
-                                    webViewClient = object : WebViewClient() {
-                                        override fun onPageFinished(view: WebView?, url: String?) {
-                                            view?.evaluateJavascript(DemoHtmlTools.WEBVIEW_INSPECT_JS) { raw ->
-                                                val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\") ?: return@evaluateJavascript
-                                                runCatching {
-                                                    val obj = JSONObject(cleaned)
-                                                    val overflow = obj.optBoolean("overflow", false)
-                                                    val brokenImgs = obj.optInt("brokenImgs", 0)
-                                                    layoutStatus = when {
-                                                        overflow -> "Overflow detected"
-                                                        brokenImgs > 0 -> "$brokenImgs broken img"
-                                                        else -> "Mobile OK"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    loadDataWithBaseURL("https://demo.local/", html, "text/html", "UTF-8", null)
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                }
-
-                if (allIssues.isNotEmpty()) {
-                    Surface(
-                        color = BronzeSoft,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Audit Findings (${allIssues.size}):", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = InkDark)
-                            allIssues.take(3).forEach { issue ->
-                                Text("• $issue", fontSize = 10.sp, color = InkMuted)
-                            }
-                        }
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                DemoHtmlTools.saveToDownloads(context, html)
-                                    .onSuccess { path -> onNotify("Saved: $path") }
-                                    .onFailure { err -> onNotify("Save failed: ${err.message}") }
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.weight(1f).height(32.dp)
-                    ) { Text("Save", fontSize = 11.sp) }
-                    OutlinedButton(
-                        onClick = {
-                            DemoHtmlTools.shareHtml(context, html)
-                                .onFailure { onNotify("Share failed: ${it.message}") }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.weight(1f).height(32.dp)
-                    ) { Text("Share", fontSize = 11.sp) }
-                    OutlinedButton(
-                        onClick = {
-                            DemoHtmlTools.openInBrowser(context, html)
-                                .onFailure { onNotify("No browser app found") }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.weight(1f).height(32.dp)
-                    ) { Text("Browser", fontSize = 11.sp) }
-                }
-            }
-        },
-        confirmButton = {
-            if (allIssues.isNotEmpty()) {
-                Button(
-                    onClick = { onAutoFix(allIssues.joinToString("\n") { "- $it" }) },
-                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
-                ) { Text("Auto-Fix", fontSize = 12.sp) }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        }
-    )
-}

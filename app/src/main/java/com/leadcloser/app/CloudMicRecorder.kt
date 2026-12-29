@@ -163,7 +163,7 @@ object CloudMicRecorder {
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
 
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code: ${body.take(120)}")
+                throw IllegalStateException("HTTP $code")
             }
             val json = JSONObject(body)
             json.optString("text").trim()

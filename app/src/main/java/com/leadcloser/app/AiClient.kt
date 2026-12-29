@@ -1,6 +1,7 @@
 package com.leadcloser.app
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -12,12 +13,27 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 object AiClient {
 
     private const val USER_AGENT = "LeadCloser-Android/1.0"
     private val THINK_TAG_REGEX = Regex("(?s)<think>.*?</think>")
     private val APP_ACTION_REGEX = Regex("(?s)<APP_ACTION>\\s*(.*?)\\s*</APP_ACTION>")
+    private val autoRotateIndex = AtomicInteger(0)
+
+    private val LIGHT_MODEL_HINTS = listOf("lite", "mini", "flash", "instant", "3b", "4b", "7b", "8b", "small", "haiku", "nano")
+    private val HEAVY_MODEL_HINTS = listOf("27b", "32b", "70b", "72b", "120b", "405b", "thinking", "reason", "uncens", "r1", "opus")
+    private val CODING_MODEL_HINTS = listOf("coder", "code", "sonnet", "gpt-4", "qwen", "gemini", "70b", "32b", "27b", "llama", "deepseek")
+
+    private val BUSINESS_INTENT_KEYWORDS = listOf(
+        "price", "pricing", "rate", "cost", "budget", "charge", "quote", "discount", "bargain",
+        "demo", "website", "site", "catalog", "catalogue", "bot", "whatsapp", "instagram",
+        "client", "lead", "customer", "reply", "pitch", "offer", "package", "proposal",
+        "follow-up", "followup", "follow up", "admin", "panel", "hosting", "delivery",
+        "bhej", "kar do", "kardo", "set ", "update", "reset", "photo", "image", "bana",
+        "handle", "model", "quota", "think", "delay"
+    )
 
     private fun normalizedRootBaseUrl(rawBaseUrl: String): String {
         val trimmed = rawBaseUrl.trim().trimEnd('/')
@@ -39,9 +55,39 @@ object AiClient {
         val detail: String = ""
     )
 
-    private val autoRotateIndex = java.util.concurrent.atomic.AtomicInteger(0)
+    fun isBusinessOrActionIntent(userText: String): Boolean {
+        val lower = userText.lowercase(Locale.US)
+        return BUSINESS_INTENT_KEYWORDS.any { lower.contains(it) }
+    }
 
-    fun resolveRouteCandidates(context: Context, settings: AppSettings): List<RouteCandidate> {
+    private fun scoreModelForTask(modelId: String, heavyTask: Boolean): Int {
+        val lower = modelId.lowercase(Locale.US)
+        return if (heavyTask) {
+            var score = 0
+            if (CODING_MODEL_HINTS.any { lower.contains(it) }) score += 30
+            if (HEAVY_MODEL_HINTS.any { lower.contains(it) }) score += 15
+            if (LIGHT_MODEL_HINTS.any { lower.contains(it) }) score -= 10
+            score
+        } else {
+            var score = 0
+            if (LIGHT_MODEL_HINTS.any { lower.contains(it) }) score += 40
+            if (HEAVY_MODEL_HINTS.any { lower.contains(it) }) score -= 25
+            score
+        }
+    }
+
+    /**
+     * Resolves prioritized candidate models.
+     * - If explicit model selected, uses that model strictly.
+     * - In `auto` mode, NEVER sends literal `"model": "auto"` unless endpoint actually lists it.
+     * - Picks lightweight/fast model for casual chat, strong capable model for Demo HTML / Deep Research / Think Med-High.
+     * - Falls back cleanly across catalog if `auto` has no verified entries.
+     */
+    fun resolveRouteCandidates(
+        context: Context,
+        settings: AppSettings,
+        heavyTask: Boolean = false
+    ): List<RouteCandidate> {
         val profiles = LeadStore.refreshProfiles(context)
         val models = LeadStore.refreshModels(context)
 
@@ -66,26 +112,26 @@ object AiClient {
         val seen = mutableSetOf<String>()
 
         fun addCandidate(s: AppSettings, pKey: String, pLabel: String, modelId: String) {
-            if (s.apiBaseUrl.isBlank() || modelId.isBlank()) return
+            if (s.apiBaseUrl.isBlank() || modelId.isBlank() || modelId.equals(AppSettings.AUTO_MODEL_ID, ignoreCase = true)) return
             val sig = "$pKey|$modelId"
             if (seen.add(sig)) {
                 candidates.add(RouteCandidate(s.copy(model = modelId), pKey, pLabel, modelId))
             }
         }
 
-        // 1. STRICTLY verified WORKING models on the ACTIVE key first
+        // 1. Verified WORKING models on active key, ranked by task fitness
         models
             .filter {
                 it.accessStatus == ModelAccessStatus.WORKING &&
                     (it.profileKey == activeKey || it.profileKey.isBlank())
             }
-            .forEach { m ->
-                addCandidate(settings, activeKey, activeProvider, m.id)
-            }
+            .sortedByDescending { scoreModelForTask(it.id, heavyTask) }
+            .forEach { m -> addCandidate(settings, activeKey, activeProvider, m.id) }
 
-        // 2. Then verified WORKING models on other saved profiles
+        // 2. Verified WORKING models on other saved profiles, ranked by task fitness
         models
             .filter { it.accessStatus == ModelAccessStatus.WORKING && it.profileKey.isNotBlank() && it.profileKey != activeKey }
+            .sortedByDescending { scoreModelForTask(it.id, heavyTask) }
             .forEach { m ->
                 val matchProfile = profiles.firstOrNull {
                     it.id == m.profileKey || it.baseUrl.trimEnd('/').equals(m.profileKey, ignoreCase = true)
@@ -105,16 +151,35 @@ object AiClient {
                 }
             }
 
-        // Never blindly pick the first/unchecked model in Auto mode.
+        // 3. If no verified WORKING models yet, check synced active catalog (skip Credits/No Access), ranked by task fitness
         if (candidates.isEmpty()) {
-            return emptyList()
+            models
+                .filter {
+                    (it.profileKey == activeKey || it.profileKey.isBlank()) &&
+                        it.accessStatus != ModelAccessStatus.CREDITS_REQUIRED &&
+                        it.accessStatus != ModelAccessStatus.NO_ACCESS
+                }
+                .sortedByDescending { scoreModelForTask(it.id, heavyTask) }
+                .take(4)
+                .forEach { m -> addCandidate(settings, activeKey, activeProvider, m.id) }
         }
 
-        // Rotate start index across verified WORKING models so traffic spreads evenly & shifts on failure
-        val size = candidates.size
-        val start = Math.floorMod(autoRotateIndex.getAndIncrement(), size)
-        val rotated = (0 until size).map { i -> candidates[(start + i) % size] }
-        return rotated
+        // 4. If synced catalog is completely empty, fall back to DEFAULT_MODEL (never literal "auto")
+        if (candidates.isEmpty() && settings.apiBaseUrl.isNotBlank()) {
+            addCandidate(settings, activeKey, activeProvider, AppSettings.DEFAULT_MODEL)
+        }
+
+        if (candidates.size <= 1) return candidates
+        val topScore = scoreModelForTask(candidates.first().modelId, heavyTask)
+        val topTier = candidates.filter { scoreModelForTask(it.modelId, heavyTask) == topScore }
+        return if (topTier.size > 1) {
+            val rest = candidates.drop(topTier.size)
+            val start = Math.floorMod(autoRotateIndex.getAndIncrement(), topTier.size)
+            val rotatedTop = (0 until topTier.size).map { i -> topTier[(start + i) % topTier.size] }
+            rotatedTop + rest
+        } else {
+            candidates
+        }
     }
 
     suspend fun classifyAndDraft(
@@ -133,9 +198,9 @@ object AiClient {
         }
 
         val pricingRule = if (settings.pricingInfo.isNotBlank()) {
-            "Business pricing & offer context (use these exact details when replying):\n${settings.pricingInfo.trim()}"
+            "Business pricing & offer context:\n${settings.pricingInfo.trim()}"
         } else {
-            "Keep pricing flexible and polite, offering to share a tailored quote after quick requirements."
+            "Keep pricing flexible and polite."
         }
 
         val systemPrompt = """
@@ -145,17 +210,13 @@ object AiClient {
             Otherwise set is_client_lead to false.
             $ownHandlesRule
             $pricingRule
-            Return ONLY valid JSON with no markdown or extra text in this exact schema:
+            Return ONLY valid JSON with no markdown or extra text:
             {"is_client_lead": boolean, "summary": "1 short line", "replies": ["reply1", "reply2", "reply3"]}
-            Rules for replies:
-            - Short, polite Hinglish messages.
-            - Include the demo link ${settings.demoUrl} when relevant.
-            - Always provide 3 distinct reply options when is_client_lead is true.
+            Replies: short polite Hinglish, include ${settings.demoUrl} when relevant.
         """.trimIndent()
 
         val historyBlock = if (recentHistory.isNotEmpty()) {
-            "Recent messages from this sender (oldest to newest):\n" +
-                recentHistory.takeLast(6).joinToString("\n") { "- $it" } + "\n\n"
+            "Recent messages:\n" + recentHistory.takeLast(6).joinToString("\n") { "- $it" } + "\n\n"
         } else ""
         val userPrompt = "Platform: $platform\nSender: $sender\n${historyBlock}Latest Message: $message"
 
@@ -165,7 +226,7 @@ object AiClient {
         }
 
         val candidates = if (context != null) {
-            resolveRouteCandidates(context, settings)
+            resolveRouteCandidates(context, settings, heavyTask = false)
         } else {
             listOf(
                 RouteCandidate(
@@ -177,24 +238,23 @@ object AiClient {
             )
         }
 
-        var lastResponse = RawCompletionResponse(
-            "",
-            TokenUsage(),
-            error = "No verified working model found. Tap 'Verify Key Access' in Settings → AI & Models or select a model manually."
-        )
+        var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No working AI model found. Configure or verify in Settings.")
         var usedModel = ""
         var usedProvider = ""
         var hit429OnProfile: String? = null
 
         for (candidate in candidates) {
-            // Avoid hammering the same key after a 429 rate-limit response
             if (hit429OnProfile == candidate.profileKey) continue
 
-            val response = callChatCompletions(
+            val response = executeChatRequest(
+                rootBase = normalizedRootBaseUrl(candidate.settings.apiBaseUrl),
                 settings = candidate.settings,
                 messages = messagesArray,
                 temperature = 0.3,
-                enableThinking = false
+                thinkLevel = ThinkLevel.OFF,
+                maxTokens = 450,
+                heavyTimeout = false,
+                useStreaming = false
             )
             usedModel = candidate.modelId
             usedProvider = candidate.providerLabel
@@ -223,8 +283,8 @@ object AiClient {
             lastResponse = response
             if (response.httpCode == 429) {
                 hit429OnProfile = candidate.profileKey
-                delay(1_000L)
-            } else if (response.httpCode !in listOf(402, 403, 404)) {
+                delay(800L)
+            } else if (response.httpCode !in listOf(402, 403, 404, 500, 502, 503, 504)) {
                 break
             }
         }
@@ -241,91 +301,48 @@ object AiClient {
         )
     }
 
-    suspend fun chat(
+    /**
+     * Streaming-capable, prompt-optimized Chat call with smart auto model routing,
+     * dynamic timeouts, safe thinking params, and immediate socket cancellation support.
+     */
+    suspend fun chatStream(
         settings: AppSettings,
         conversation: List<ChatMessage>,
-        enableThinking: Boolean,
+        thinkLevel: ThinkLevel,
         deepResearch: Boolean = false,
         planMode: Boolean = false,
         demoHtmlMode: Boolean = false,
         attachedImageBase64: String? = null,
         attachedImageMime: String = "image/jpeg",
         attachedFileText: String? = null,
-        context: Context? = null
+        searchSources: List<WebSearchSource> = emptyList(),
+        context: Context? = null,
+        onRegisterConnection: (HttpURLConnection?) -> Unit = {},
+        onStage: (String) -> Unit = {},
+        onStreamDelta: (String, String, String) -> Unit = { _, _, _ -> } // (accumulatedText, usedModel, usedProvider)
     ): AiChatResult = withContext(Dispatchers.IO) {
-        val ownHandles = settings.parsedOwnHandles()
-        val handleNote = if (ownHandles.isNotEmpty()) {
-            "My own handles (never confuse these with client names): ${ownHandles.joinToString(", ")}."
-        } else ""
-        val pricingNote = if (settings.pricingInfo.isNotBlank()) {
-            "My Pricing & Offer Info:\n${settings.pricingInfo.trim()}"
-        } else {
-            "Pricing info not yet configured in Settings."
-        }
+        val lastUserText = conversation.lastOrNull { it.role == "user" }?.content.orEmpty()
+        val needsBusinessContext = demoHtmlMode || planMode || isBusinessOrActionIntent(lastUserText)
+        val heavyTask = demoHtmlMode || deepResearch || planMode || thinkLevel == ThinkLevel.MED || thinkLevel == ThinkLevel.HIGH
 
-        val demoHtmlRule = if (demoHtmlMode) {
-            """
-            DEMO HTML MODE IS ON:
-            Build a complete, modern, mobile-responsive single-file demo website in ONE ```html ... ``` code block (include inline CSS and minimal JS).
-            Requirements:
-            - Clean luxury aesthetic (mobile-first, smooth spacing, attractive cards, hero section, product/service grid, pricing/offers, and WhatsApp CTA button).
-            - Output the FULL runnable HTML starting with <!DOCTYPE html> inside ```html ... ``` with zero placeholders or "// add more here".
-            - Keep explanations to 1-2 short Hinglish lines outside the code block.
-            """.trimIndent()
-        } else ""
+        val systemPrompt = buildChatSystemPrompt(
+            settings = settings,
+            thinkLevel = thinkLevel,
+            deepResearch = deepResearch,
+            planMode = planMode,
+            demoHtmlMode = demoHtmlMode,
+            needsBusinessContext = needsBusinessContext,
+            searchSources = searchSources
+        )
 
-        val planRule = if (planMode) {
-            """
-            PLAN MODE IS ON (GIVE YOUR ABSOLUTE BEST):
-            Deliver your highest-quality, best-in-class master plan. Break down the exact goal, step-by-step execution plan, best recommendations, potential mistakes/edge cases to avoid, exact ready-to-send Hinglish scripts, pricing/conversion tactics, and a clear next-step checklist.
-            """.trimIndent()
-        } else ""
-
-        val researchRule = if (deepResearch) {
-            """
-            DEEP RESEARCH MODE IS ON:
-            Think deeply and provide a structured, comprehensive, step-by-step analysis with clear headings, comparisons, pros/cons, pricing strategy, and actionable next steps.
-            """.trimIndent()
-        } else ""
-
-        val systemPrompt = """
-            You are LeadCloser AI, a sharp Hinglish freelance & sales closing assistant for an Indian web/bot development studio.
-            Demo link: ${settings.demoUrl}
-            $handleNote
-            $pricingNote
-            $demoHtmlRule
-            $planRule
-            $researchRule
-            Help draft polite, persuasive Hinglish replies, handle price objections, write follow-ups, and close deals concisely.
-
-            APP CONTROL (IMPORTANT):
-            If the user explicitly asks to change an app setting (in Hindi, Hinglish, or English), confirm briefly AND append a hidden action tag at the very end of your reply:
-            <APP_ACTION>{"action":"ACTION_NAME","value":"NEW_VALUE"}</APP_ACTION>
-            Supported ACTION_NAME values:
-            - update_pricing (value = full new pricing & offer text)
-            - update_demo_url (value = new https:// URL)
-            - add_own_handle (value = handle/name to add)
-            - set_think_mode (value = "true" or "false")
-            - set_model (value = exact model id or "auto")
-            - set_quota (value = total quota integer tokens, e.g. "5000000")
-            - reset_quota (value = "true")
-            - set_reply_delay (value = seconds: "0", "10", "15", "30", "60", or "120")
-            - send_reply (special schema: {"action":"send_reply","sender":"client name or LATEST","value":"reply text","delay_seconds":"10"})
-              When the user asks to send/reply directly to a client notification (e.g. "10 second me reply kar do" or "Rahul ko reply bhejo"), emit send_reply!
-            - fetch_reference_url (value = https:// URL to analyze layout/colors for a demo website)
-            - generate_photo (special schema: {"action":"generate_photo","prompt":"detailed English image prompt","style":"Boutique Product","aspect":"3:4"})
-              Allowed styles: "Boutique Product", "Catalog", "Model Wear", "Promo Graphics". Allowed aspects: "3:4", "1:1".
-            Never include <APP_ACTION> unless the user asked to update a setting, send a reply, or generate a photo.
-        """.trimIndent()
-
-        val recent = conversation.takeLast(14)
+        val recent = conversation.takeLast(if (needsBusinessContext || heavyTask) 12 else 8)
         val messagesArray = JSONArray().apply {
             put(JSONObject().put("role", "system").put("content", systemPrompt))
             recent.forEachIndexed { idx, msg ->
                 val role = if (msg.role == "assistant") "assistant" else "user"
                 val isLastUser = idx == recent.lastIndex && role == "user"
                 val textBody = if (isLastUser && !attachedFileText.isNullOrBlank()) {
-                    "${msg.content}\n\n[Attached File Content]:\n${attachedFileText.take(6_000)}"
+                    "${msg.content}\n\n[Attached File]:\n${attachedFileText.take(6_000)}"
                 } else {
                     msg.content
                 }
@@ -346,8 +363,9 @@ object AiClient {
             }
         }
 
+        onStage("Selecting model...")
         val candidates = if (context != null) {
-            resolveRouteCandidates(context, settings)
+            resolveRouteCandidates(context, settings, heavyTask = heavyTask)
         } else {
             listOf(
                 RouteCandidate(
@@ -359,32 +377,60 @@ object AiClient {
             )
         }
 
-        var lastResponse = RawCompletionResponse(
-            "",
-            TokenUsage(),
-            error = "No verified working model found. Tap 'Verify Key Access' in Settings → AI & Models or select a model manually."
-        )
+        if (candidates.isEmpty()) {
+            return@withContext AiChatResult(
+                content = "",
+                error = "No AI model available. Configure Base URL & sync models in Settings."
+            )
+        }
+
+        val maxTokens = when {
+            demoHtmlMode -> 4096
+            deepResearch || planMode -> 3200
+            else -> thinkLevel.maxTokens
+        }
+        val temperature = when {
+            demoHtmlMode -> 0.45
+            deepResearch || planMode -> 0.4
+            else -> 0.6
+        }
+
+        var lastResponse = RawCompletionResponse("", TokenUsage(), error = "No working AI model responded.")
         var usedModel = ""
         var usedProvider = ""
-        var hit429OnProfile: String? = null
+        var attempts = 0
+        val maxAttempts = candidates.size.coerceAtMost(2)
 
         for (candidate in candidates) {
-            if (hit429OnProfile == candidate.profileKey) continue
+            if (attempts >= maxAttempts) break
+            attempts++
 
-            val response = callChatCompletions(
-                settings = candidate.settings,
-                messages = messagesArray,
-                temperature = if (deepResearch || planMode) 0.4 else 0.5,
-                enableThinking = enableThinking || deepResearch || planMode
-            )
+            val shortName = candidate.modelId.substringAfterLast("/")
+            onStage(if (attempts == 1) "Connecting to $shortName..." else "Retrying with $shortName...")
             usedModel = candidate.modelId
             usedProvider = candidate.providerLabel
+
+            val response = executeChatRequest(
+                rootBase = normalizedRootBaseUrl(candidate.settings.apiBaseUrl),
+                settings = candidate.settings,
+                messages = messagesArray,
+                temperature = temperature,
+                thinkLevel = thinkLevel,
+                maxTokens = maxTokens,
+                heavyTimeout = heavyTask,
+                useStreaming = true,
+                onRegisterConnection = onRegisterConnection,
+                onStage = onStage,
+                onStreamDelta = { partial ->
+                    onStreamDelta(partial, usedModel, usedProvider)
+                }
+            )
 
             if (context != null) {
                 LeadStore.recordProfileUsage(context, candidate.profileKey, response.usage.totalTokens, response.remoteQuota)
                 if (response.error == null) {
                     LeadStore.updateModelAccessStatus(context, candidate.modelId, candidate.profileKey, ModelAccessStatus.WORKING)
-                } else {
+                } else if (response.httpCode > 0) {
                     classifyStatusFromHttp(response.httpCode)?.let { st ->
                         LeadStore.updateModelAccessStatus(context, candidate.modelId, candidate.profileKey, st)
                     }
@@ -392,42 +438,26 @@ object AiClient {
             }
 
             if (response.error == null) {
-                val withoutThink = response.content.replace(THINK_TAG_REGEX, "").trim()
-                val parsedActions = mutableListOf<AppAction>()
-                APP_ACTION_REGEX.findAll(withoutThink).forEach { match ->
-                    val rawJson = match.groupValues[1].trim()
-                    runCatching {
-                        val obj = JSONObject(rawJson)
-                        val action = obj.optString("action").trim()
-                        val value = obj.optString("value").trim()
-                        val prompt = obj.optString("prompt").trim()
-                        val style = obj.optString("style").trim()
-                        val aspect = obj.optString("aspect").trim()
-                        val sender = obj.optString("sender").trim()
-                        val delayRaw = obj.optString("delay_seconds", "").trim()
-                        val delaySec = delayRaw.filter { it.isDigit() }.toIntOrNull() ?: -1
-                        if (action.isNotEmpty()) {
-                            parsedActions.add(AppAction(action, value, prompt, style, aspect, sender, delaySec))
-                        }
-                    }
-                }
-                val cleanReply = withoutThink.replace(APP_ACTION_REGEX, "").trim()
+                val (cleanReply, parsedActions) = parseActionsAndClean(response.content)
                 return@withContext AiChatResult(
                     content = cleanReply,
                     usage = response.usage,
                     actions = parsedActions,
                     remoteQuota = response.remoteQuota,
                     usedModel = usedModel,
-                    usedProvider = usedProvider
+                    usedProvider = usedProvider,
+                    sources = searchSources
                 )
             }
+
             lastResponse = response
-            if (response.httpCode == 429) {
-                hit429OnProfile = candidate.profileKey
-                delay(1_000L)
-            } else if (response.httpCode !in listOf(402, 403, 404)) {
+            val retryable = response.httpCode == 429 ||
+                response.httpCode in 500..599 ||
+                response.isTimeout
+            if (!retryable || attempts >= maxAttempts) {
                 break
             }
+            delay(500L)
         }
 
         AiChatResult(
@@ -436,8 +466,364 @@ object AiClient {
             remoteQuota = lastResponse.remoteQuota,
             usedModel = usedModel,
             usedProvider = usedProvider,
+            sources = searchSources,
             error = lastResponse.error
         )
+    }
+
+    private fun buildChatSystemPrompt(
+        settings: AppSettings,
+        thinkLevel: ThinkLevel,
+        deepResearch: Boolean,
+        planMode: Boolean,
+        demoHtmlMode: Boolean,
+        needsBusinessContext: Boolean,
+        searchSources: List<WebSearchSource>
+    ): String {
+        // Ultra-concise prompt for casual greetings / simple Q&A (cuts token bloat massively!)
+        if (!needsBusinessContext && !deepResearch && !demoHtmlMode && !planMode) {
+            return "You are LeadCloser AI, a helpful and concise Hinglish assistant. Reply naturally in short, clear messages. Do NOT paste unsolicited demo links or sales pitches unless asked."
+        }
+
+        val sb = StringBuilder()
+        sb.append("You are LeadCloser AI, a sharp Hinglish assistant for an Indian web/bot studio.\n")
+
+        if (needsBusinessContext) {
+            val ownHandles = settings.parsedOwnHandles()
+            if (ownHandles.isNotEmpty()) {
+                sb.append("Owner handles (never confuse with client names): ${ownHandles.joinToString(", ")}.\n")
+            }
+            if (settings.pricingInfo.isNotBlank()) {
+                sb.append("Pricing & Offer Info:\n${settings.pricingInfo.trim()}\n")
+            }
+            if (settings.demoUrl.isNotBlank()) {
+                sb.append("Demo URL (share ONLY when relevant to client pitch/demo): ${settings.demoUrl}\n")
+            }
+        }
+
+        if (thinkLevel == ThinkLevel.MED || thinkLevel == ThinkLevel.HIGH) {
+            sb.append("Reasoning depth: ${thinkLevel.label}. Analyze carefully before answering.\n")
+        }
+
+        if (demoHtmlMode) {
+            sb.append(
+                """
+                DEMO HTML MODE:
+                Output a complete, mobile-responsive single-file demo website in ONE ```html ... ``` code block (inline CSS + minimal JS).
+                Avoid generic purple/pink neon gradients or Lorem Ipsum. Use refined warm luxury typography, clean spacing, realistic sections, and a WhatsApp CTA (`https://wa.me/...`).
+                Start with <!DOCTYPE html> and end with </html>. Keep text outside the code block to 1-2 short Hinglish lines.
+                """.trimIndent()
+            )
+            sb.append("\n")
+        }
+
+        if (planMode) {
+            sb.append("PLAN MODE: Provide a clear step-by-step execution plan, risks to avoid, ready Hinglish scripts, and a short checklist.\n")
+        }
+
+        if (deepResearch) {
+            sb.append("DEEP RESEARCH MODE: Give a structured, thorough answer with clear headings, trade-offs, and actionable steps.\n")
+            if (searchSources.isNotEmpty()) {
+                sb.append("Verified web search sources:\n")
+                searchSources.forEachIndexed { idx, s ->
+                    sb.append("[${idx + 1}] ${s.title} — ${s.url}\n")
+                    if (s.snippet.isNotBlank()) sb.append("    ${s.snippet}\n")
+                }
+                sb.append("Cite sources naturally using [1], [2] where relevant. Do NOT invent URLs.\n")
+            }
+        }
+
+        if (needsBusinessContext) {
+            sb.append(
+                """
+                APP CONTROL (emit ONLY when user explicitly asks to change a setting, send a reply, or generate a photo):
+                <APP_ACTION>{"action":"ACTION_NAME","value":"NEW_VALUE"}</APP_ACTION>
+                Actions: update_pricing, update_demo_url, add_own_handle, set_think_mode, set_model, set_quota, reset_quota, set_reply_delay ("0"|"10"|"15"|"30"|"60"|"120"),
+                send_reply ({"action":"send_reply","sender":"name or LATEST","value":"text","delay_seconds":"10"}),
+                generate_photo ({"action":"generate_photo","prompt":"detailed English prompt","style":"Boutique Product","aspect":"3:4"}).
+                """.trimIndent()
+            )
+        }
+
+        return sb.toString().trim()
+    }
+
+    private fun parseActionsAndClean(rawContent: String): Pair<String, List<AppAction>> {
+        val withoutThink = rawContent.replace(THINK_TAG_REGEX, "").trim()
+        val parsedActions = mutableListOf<AppAction>()
+        APP_ACTION_REGEX.findAll(withoutThink).forEach { match ->
+            val rawJson = match.groupValues[1].trim()
+            runCatching {
+                val obj = JSONObject(rawJson)
+                val action = obj.optString("action").trim()
+                val value = obj.optString("value").trim()
+                val prompt = obj.optString("prompt").trim()
+                val style = obj.optString("style").trim()
+                val aspect = obj.optString("aspect").trim()
+                val sender = obj.optString("sender").trim()
+                val delayRaw = obj.optString("delay_seconds", "").trim()
+                val delaySec = delayRaw.filter { it.isDigit() }.toIntOrNull() ?: -1
+                if (action.isNotEmpty()) {
+                    parsedActions.add(AppAction(action, value, prompt, style, aspect, sender, delaySec))
+                }
+            }
+        }
+        val cleanReply = withoutThink.replace(APP_ACTION_REGEX, "").trim()
+        return cleanReply to parsedActions
+    }
+
+    private data class RawCompletionResponse(
+        val content: String,
+        val usage: TokenUsage,
+        val remoteQuota: RemoteQuotaSnapshot? = null,
+        val httpCode: Int = 0,
+        val isTimeout: Boolean = false,
+        val error: String? = null
+    )
+
+    private fun executeChatRequest(
+        rootBase: String,
+        settings: AppSettings,
+        messages: JSONArray,
+        temperature: Double,
+        thinkLevel: ThinkLevel,
+        maxTokens: Int,
+        heavyTimeout: Boolean,
+        useStreaming: Boolean,
+        onRegisterConnection: (HttpURLConnection?) -> Unit = {},
+        onStage: (String) -> Unit = {},
+        onStreamDelta: (String) -> Unit = {}
+    ): RawCompletionResponse {
+        if (rootBase.isEmpty()) {
+            return RawCompletionResponse("", TokenUsage(), error = "API Base URL is empty.")
+        }
+
+        val connectMs = if (heavyTimeout) 25_000 else 20_000
+        val readMs = if (heavyTimeout) 180_000 else 45_000
+
+        var includeReasoningParam = thinkLevel != ThinkLevel.OFF
+        var includeStreamOptions = useStreaming
+        var streamEnabled = useStreaming
+
+        // Up to 3 safe automatic parameter-stripping retries on HTTP 400/422
+        repeat(3) {
+            val res = performSingleHttpCall(
+                rootBase = rootBase,
+                settings = settings,
+                messages = messages,
+                temperature = temperature,
+                thinkLevel = thinkLevel,
+                maxTokens = maxTokens,
+                includeReasoningParam = includeReasoningParam,
+                stream = streamEnabled,
+                includeStreamOptions = includeStreamOptions,
+                connectMs = connectMs,
+                readMs = readMs,
+                onRegisterConnection = onRegisterConnection,
+                onStage = onStage,
+                onStreamDelta = onStreamDelta
+            )
+
+            if (res.error == null) return res
+
+            val errLower = res.error.lowercase(Locale.US)
+            if (res.httpCode in listOf(400, 422)) {
+                if (includeStreamOptions && (errLower.contains("stream_options") || errLower.contains("include_usage"))) {
+                    includeStreamOptions = false
+                    return@repeat
+                }
+                if (includeReasoningParam && (
+                        errLower.contains("reasoning_effort") ||
+                            errLower.contains("enable_thinking") ||
+                            errLower.contains("thinking") ||
+                            errLower.contains("reasoning") ||
+                            errLower.contains("unknown")
+                        )
+                ) {
+                    includeReasoningParam = false
+                    return@repeat
+                }
+                if (streamEnabled && errLower.contains("stream")) {
+                    streamEnabled = false
+                    includeStreamOptions = false
+                    return@repeat
+                }
+            }
+
+            return res
+        }
+
+        return RawCompletionResponse("", TokenUsage(), error = "Request failed after parameter compatibility retries.")
+    }
+
+    private fun performSingleHttpCall(
+        rootBase: String,
+        settings: AppSettings,
+        messages: JSONArray,
+        temperature: Double,
+        thinkLevel: ThinkLevel,
+        maxTokens: Int,
+        includeReasoningParam: Boolean,
+        stream: Boolean,
+        includeStreamOptions: Boolean,
+        connectMs: Int,
+        readMs: Int,
+        onRegisterConnection: (HttpURLConnection?) -> Unit,
+        onStage: (String) -> Unit,
+        onStreamDelta: (String) -> Unit
+    ): RawCompletionResponse {
+        val payload = JSONObject().apply {
+            put("model", settings.model.ifBlank { AppSettings.DEFAULT_MODEL })
+            put("temperature", temperature)
+            put("max_tokens", maxTokens)
+            if (includeReasoningParam && thinkLevel.effortParam != null) {
+                put("reasoning_effort", thinkLevel.effortParam)
+            }
+            if (stream) {
+                put("stream", true)
+                if (includeStreamOptions) {
+                    put("stream_options", JSONObject().put("include_usage", true))
+                }
+            }
+            put("messages", messages)
+        }
+
+        val promptChars = messages.toString().length
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("$rootBase/chat/completions").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = connectMs
+                readTimeout = readMs
+                doOutput = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", if (stream) "text/event-stream, application/json" else "application/json")
+                if (settings.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
+                }
+            }
+            onRegisterConnection(connection)
+
+            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload.toString())
+                writer.flush()
+            }
+
+            val code = connection.responseCode
+            val headerQuota = extractQuotaFromHeaders(connection, "Headers")
+
+            if (code !in 200..299) {
+                val errBody = connection.errorStream?.let { s ->
+                    runCatching { BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() } }.getOrDefault("")
+                }.orEmpty()
+                val shortErr = extractConciseErrorMessage(code, errBody, connection.getHeaderField("retry-after"))
+                return RawCompletionResponse("", TokenUsage(), headerQuota, code, false, shortErr)
+            }
+
+            val contentType = connection.contentType.orEmpty().lowercase(Locale.US)
+            if (stream && contentType.contains("event-stream")) {
+                onStage("Streaming reply...")
+                val acc = StringBuilder()
+                var usage: TokenUsage? = null
+                var lastEmitMs = 0L
+
+                BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty() || trimmed.startsWith(":")) {
+                            line = reader.readLine()
+                            continue
+                        }
+                        if (trimmed.startsWith("data:")) {
+                            val data = trimmed.removePrefix("data:").trim()
+                            if (data == "[DONE]") break
+                            runCatching {
+                                val obj = JSONObject(data)
+                                val deltaObj = obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
+                                val piece = deltaObj?.optString("content").orEmpty()
+                                if (piece.isNotEmpty()) {
+                                    acc.append(piece)
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitMs >= 70L) {
+                                        lastEmitMs = now
+                                        val previewClean = acc.toString()
+                                            .replace(THINK_TAG_REGEX, "")
+                                            .replace(APP_ACTION_REGEX, "")
+                                        onStreamDelta(previewClean)
+                                    }
+                                }
+                                val uObj = obj.optJSONObject("usage")
+                                if (uObj != null && (uObj.has("total_tokens") || uObj.has("completion_tokens"))) {
+                                    val p = uObj.optInt("prompt_tokens", 0)
+                                    val c = uObj.optInt("completion_tokens", 0)
+                                    val t = uObj.optInt("total_tokens", p + c)
+                                    usage = TokenUsage(p, c, t)
+                                }
+                            }
+                        }
+                        line = reader.readLine()
+                    }
+                }
+
+                val fullText = acc.toString()
+                val finalUsage = usage ?: TokenUsage(
+                    promptChars / 4,
+                    fullText.length / 4,
+                    ((promptChars + fullText.length) / 4).coerceAtLeast(1)
+                )
+                return RawCompletionResponse(fullText, finalUsage, headerQuota, code)
+            } else {
+                // Standard JSON non-streaming response
+                val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { it.readText() }
+                val root = JSONObject(body)
+                val content = root
+                    .optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content")
+                    .orEmpty()
+                val usageObj = root.optJSONObject("usage")
+                val usage = if (usageObj != null && (usageObj.has("total_tokens") || usageObj.has("prompt_tokens") || usageObj.has("completion_tokens"))) {
+                    val prompt = usageObj.optInt("prompt_tokens", 0)
+                    val completion = usageObj.optInt("completion_tokens", 0)
+                    val total = usageObj.optInt("total_tokens", prompt + completion)
+                    TokenUsage(prompt, completion, total)
+                } else {
+                    val estimatedTotal = ((promptChars + content.length) / 4).coerceAtLeast(1)
+                    TokenUsage(promptChars / 4, content.length / 4, estimatedTotal)
+                }
+                return RawCompletionResponse(content, usage, headerQuota, code)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: java.net.SocketTimeoutException) {
+            return RawCompletionResponse("", TokenUsage(), httpCode = 0, isTimeout = true, error = "Request timed out — tap Retry.")
+        } catch (e: Exception) {
+            return RawCompletionResponse("", TokenUsage(), error = e.message?.take(120) ?: "Connection failed")
+        } finally {
+            onRegisterConnection(null)
+            connection?.disconnect()
+        }
+    }
+
+    private fun extractConciseErrorMessage(code: Int, rawBody: String, retryAfter: String?): String {
+        val parsedMsg = runCatching {
+            val obj = JSONObject(rawBody)
+            obj.optJSONObject("error")?.optString("message")
+                ?.takeIf { it.isNotBlank() }
+                ?: obj.optString("message").takeIf { it.isNotBlank() }
+        }.getOrNull()
+
+        val retryHint = retryAfter?.trim()?.takeIf { it.isNotEmpty() }?.let { " (retry after ${it}s)" }.orEmpty()
+        return when {
+            code == 401 -> "Invalid API key (HTTP 401)"
+            code == 402 -> "Credits required (HTTP 402)"
+            code == 429 -> "Rate limited (HTTP 429)$retryHint"
+            !parsedMsg.isNullOrBlank() -> "HTTP $code: ${parsedMsg.take(120)}"
+            else -> "HTTP $code$retryHint"
+        }
     }
 
     suspend fun verifyModelAccess(
@@ -451,10 +837,7 @@ object AiClient {
             put("model", modelId)
             put("max_tokens", 1)
             put("temperature", 0)
-            put(
-                "messages",
-                JSONArray().put(JSONObject().put("role", "user").put("content", "hi"))
-            )
+            put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
         }
 
         var connection: HttpURLConnection? = null
@@ -558,7 +941,7 @@ object AiClient {
                     models.add(ModelInfo(id = id, owner = owner, isFree = isFree, profileKey = profileKey))
                 }
             } else {
-                errorMsg = "Models HTTP $code: ${body.take(160)}"
+                errorMsg = extractConciseErrorMessage(code, body, null)
             }
         } catch (e: Exception) {
             errorMsg = e.message ?: "Failed to sync models"
@@ -729,108 +1112,6 @@ object AiClient {
             balanceLabel = second.balanceLabel.ifBlank { first.balanceLabel },
             updatedAtMs = System.currentTimeMillis()
         )
-    }
-
-    private data class RawCompletionResponse(
-        val content: String,
-        val usage: TokenUsage,
-        val remoteQuota: RemoteQuotaSnapshot? = null,
-        val httpCode: Int = 0,
-        val error: String? = null
-    )
-
-    private fun callChatCompletions(
-        settings: AppSettings,
-        messages: JSONArray,
-        temperature: Double,
-        enableThinking: Boolean
-    ): RawCompletionResponse {
-        val rootBase = normalizedRootBaseUrl(settings.apiBaseUrl)
-        if (rootBase.isEmpty()) {
-            return RawCompletionResponse("", TokenUsage(), error = "API Base URL is empty. Configure it in Settings.")
-        }
-
-        // First attempt: omit enable_thinking when false so strict gateways (Malibu/Groq/Cerebras) never reject unknown fields.
-        val first = executeChatPost(rootBase, settings, messages, temperature, includeThinking = enableThinking)
-        if (first.httpCode in listOf(400, 422) && enableThinking) {
-            return executeChatPost(rootBase, settings, messages, temperature, includeThinking = false)
-        }
-        return first
-    }
-
-    private fun executeChatPost(
-        rootBase: String,
-        settings: AppSettings,
-        messages: JSONArray,
-        temperature: Double,
-        includeThinking: Boolean
-    ): RawCompletionResponse {
-        val payload = JSONObject().apply {
-            put("model", settings.model.ifBlank { AppSettings.DEFAULT_MODEL })
-            put("temperature", temperature)
-            if (includeThinking) put("enable_thinking", true)
-            put("messages", messages)
-        }
-
-        val promptChars = messages.toString().length
-        var connection: HttpURLConnection? = null
-        try {
-            connection = (URL("$rootBase/chat/completions").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 45_000
-                doOutput = true
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Accept", "application/json")
-                if (settings.apiKey.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer ${settings.apiKey}")
-                }
-            }
-
-            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
-                writer.flush()
-            }
-
-            val code = connection.responseCode
-            val headerQuota = extractQuotaFromHeaders(connection, "Headers")
-
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val body = stream?.let {
-                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
-            }.orEmpty()
-
-            if (code !in 200..299) {
-                val retryAfter = connection.getHeaderField("retry-after")?.trim()?.let { " (retry after ${it}s)" }.orEmpty()
-                return RawCompletionResponse("", TokenUsage(), headerQuota, code, "HTTP $code$retryAfter: ${body.take(200)}")
-            }
-
-            val root = JSONObject(body)
-            val content = root
-                .optJSONArray("choices")
-                ?.optJSONObject(0)
-                ?.optJSONObject("message")
-                ?.optString("content")
-                .orEmpty()
-
-            val usageObj = root.optJSONObject("usage")
-            val usage = if (usageObj != null && (usageObj.has("total_tokens") || usageObj.has("prompt_tokens") || usageObj.has("completion_tokens"))) {
-                val prompt = usageObj.optInt("prompt_tokens", 0)
-                val completion = usageObj.optInt("completion_tokens", 0)
-                val total = usageObj.optInt("total_tokens", prompt + completion)
-                TokenUsage(promptTokens = prompt, completionTokens = completion, totalTokens = total)
-            } else {
-                val estimatedTotal = ((promptChars + content.length) / 4).coerceAtLeast(1)
-                TokenUsage(promptChars / 4, content.length / 4, estimatedTotal)
-            }
-
-            return RawCompletionResponse(content, usage, headerQuota, code)
-        } catch (e: Exception) {
-            return RawCompletionResponse("", TokenUsage(), error = e.message ?: "Request failed")
-        } finally {
-            connection?.disconnect()
-        }
     }
 
     private fun parseModelJson(

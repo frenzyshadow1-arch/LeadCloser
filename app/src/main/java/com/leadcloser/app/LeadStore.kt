@@ -48,6 +48,13 @@ object LeadStore {
     private const val KEY_TTS_API_KEY = "tts_api_key"
     private const val KEY_TTS_MODEL = "tts_model"
     private const val KEY_TTS_VOICE = "tts_voice"
+    private const val KEY_THINK_LEVEL = "think_level"
+    private const val KEY_USE_CLOUD_MIC = "use_cloud_mic"
+    private const val KEY_USE_CLOUD_TTS = "use_cloud_tts"
+    private const val KEY_TTS_LANGUAGE = "tts_language"
+    private const val KEY_TTS_SPEED = "tts_speed"
+    private const val KEY_SEARCH_PROVIDER_URL = "search_provider_url"
+    private const val KEY_SEARCH_API_KEY = "search_api_key"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
     private const val KEY_USED_TOKENS = "quota_used"
@@ -148,7 +155,14 @@ object LeadStore {
             ttsBaseUrl = p.getString(KEY_TTS_BASE_URL, "")?.trim().orEmpty(),
             ttsApiKey = p.getString(KEY_TTS_API_KEY, "")?.trim().orEmpty(),
             ttsModel = p.getString(KEY_TTS_MODEL, "tts-1")?.trim().takeUnless { it.isNullOrEmpty() } ?: "tts-1",
-            ttsVoice = p.getString(KEY_TTS_VOICE, "alloy")?.trim().takeUnless { it.isNullOrEmpty() } ?: "alloy"
+            ttsVoice = p.getString(KEY_TTS_VOICE, "alloy")?.trim().takeUnless { it.isNullOrEmpty() } ?: "alloy",
+            thinkLevel = ThinkLevel.fromName(p.getString(KEY_THINK_LEVEL, if (p.getBoolean(KEY_THINK_MODE, false)) ThinkLevel.LOW.name else ThinkLevel.OFF.name)),
+            useCloudMic = p.getBoolean(KEY_USE_CLOUD_MIC, false),
+            useCloudTts = p.getBoolean(KEY_USE_CLOUD_TTS, false),
+            ttsLanguage = p.getString(KEY_TTS_LANGUAGE, "hi-IN")?.trim().takeUnless { it.isNullOrEmpty() } ?: "hi-IN",
+            ttsSpeed = p.getFloat(KEY_TTS_SPEED, 1.0f).coerceIn(0.85f, 1.2f),
+            searchProviderUrl = p.getString(KEY_SEARCH_PROVIDER_URL, "")?.trim().orEmpty(),
+            searchApiKey = p.getString(KEY_SEARCH_API_KEY, "")?.trim().orEmpty()
         )
         _settingsFlow.value = settings
         return settings
@@ -179,7 +193,12 @@ object LeadStore {
             ttsBaseUrl = settings.ttsBaseUrl.trim(),
             ttsApiKey = settings.ttsApiKey.trim(),
             ttsModel = settings.ttsModel.trim().ifEmpty { "tts-1" },
-            ttsVoice = settings.ttsVoice.trim().ifEmpty { "alloy" }
+            ttsVoice = settings.ttsVoice.trim().ifEmpty { "alloy" },
+            thinkMode = settings.thinkLevel != ThinkLevel.OFF,
+            ttsLanguage = settings.ttsLanguage.trim().ifEmpty { "hi-IN" },
+            ttsSpeed = settings.ttsSpeed.coerceIn(0.85f, 1.2f),
+            searchProviderUrl = settings.searchProviderUrl.trim(),
+            searchApiKey = settings.searchApiKey.trim()
         )
         prefs(context).edit()
             .putString(KEY_API_BASE_URL, normalized.apiBaseUrl)
@@ -193,6 +212,7 @@ object LeadStore {
             .putString(KEY_ACTIVE_PROFILE_ID, normalized.activeProfileId)
             .putBoolean(KEY_FREE_MODELS_ONLY, normalized.freeModelsOnly)
             .putBoolean(KEY_THINK_MODE, normalized.thinkMode)
+            .putString(KEY_THINK_LEVEL, normalized.thinkLevel.name)
             .putInt(KEY_REPLY_DELAY_SECONDS, normalized.replyDelaySeconds)
             .putBoolean(KEY_AUTO_QUEUE_REPLY, normalized.autoQueueDelayedReply)
             .putString(KEY_IMAGE_PROVIDER, normalized.imageProvider)
@@ -204,6 +224,12 @@ object LeadStore {
             .putString(KEY_TTS_API_KEY, normalized.ttsApiKey)
             .putString(KEY_TTS_MODEL, normalized.ttsModel)
             .putString(KEY_TTS_VOICE, normalized.ttsVoice)
+            .putBoolean(KEY_USE_CLOUD_MIC, normalized.useCloudMic)
+            .putBoolean(KEY_USE_CLOUD_TTS, normalized.useCloudTts)
+            .putString(KEY_TTS_LANGUAGE, normalized.ttsLanguage)
+            .putFloat(KEY_TTS_SPEED, normalized.ttsSpeed)
+            .putString(KEY_SEARCH_PROVIDER_URL, normalized.searchProviderUrl)
+            .putString(KEY_SEARCH_API_KEY, normalized.searchApiKey)
             .apply()
         _settingsFlow.value = normalized
         return normalized
@@ -884,6 +910,32 @@ object LeadStore {
         _chatFlow.value = updated
     }
 
+    fun updateChatMessage(context: Context, messageId: String, persist: Boolean = true, transform: (ChatMessage) -> ChatMessage) {
+        if (persist) {
+            val updated = synchronized(lock) {
+                val current = readChatLocked(context).map { msg ->
+                    if (msg.id == messageId) transform(msg) else msg
+                }
+                writeChatLocked(context, current)
+                current
+            }
+            _chatFlow.value = updated
+        } else {
+            _chatFlow.value = _chatFlow.value.map { msg ->
+                if (msg.id == messageId) transform(msg) else msg
+            }
+        }
+    }
+
+    fun removeChatMessage(context: Context, messageId: String) {
+        val updated = synchronized(lock) {
+            val current = readChatLocked(context).filterNot { it.id == messageId }
+            writeChatLocked(context, current)
+            current
+        }
+        _chatFlow.value = updated
+    }
+
     fun attachAudioToMessage(context: Context, messageId: String, audioPath: String) {
         val updated = synchronized(lock) {
             val current = readChatLocked(context).map { msg ->
@@ -1011,6 +1063,21 @@ object LeadStore {
                 val a = actionsArr.optString(j).trim()
                 if (a.isNotEmpty()) actions.add(a)
             }
+            val sourcesArr = obj.optJSONArray("sources") ?: JSONArray()
+            val sources = ArrayList<WebSearchSource>(sourcesArr.length())
+            for (s in 0 until sourcesArr.length()) {
+                val sObj = sourcesArr.optJSONObject(s) ?: continue
+                val url = sObj.optString("url").trim()
+                if (url.isNotEmpty()) {
+                    sources.add(
+                        WebSearchSource(
+                            title = sObj.optString("title", url),
+                            url = url,
+                            snippet = sObj.optString("snippet", "")
+                        )
+                    )
+                }
+            }
             list.add(
                 ChatMessage(
                     id = obj.optString("id"),
@@ -1023,6 +1090,12 @@ object LeadStore {
                     audioPath = obj.optString("audioPath", ""),
                     usedModel = obj.optString("usedModel", ""),
                     usedProvider = obj.optString("usedProvider", ""),
+                    modeTag = obj.optString("modeTag", ""),
+                    errorText = obj.optString("errorText", ""),
+                    failedPrompt = obj.optString("failedPrompt", ""),
+                    sources = sources,
+                    warningTag = obj.optString("warningTag", ""),
+                    isStreaming = false,
                     timestampMs = obj.optLong("timestampMs", 0L)
                 )
             )
@@ -1035,6 +1108,15 @@ object LeadStore {
         for (msg in messages) {
             val actionsArr = JSONArray()
             msg.appliedActions.forEach { actionsArr.put(it) }
+            val sourcesArr = JSONArray()
+            msg.sources.forEach { s ->
+                sourcesArr.put(
+                    JSONObject()
+                        .put("title", s.title)
+                        .put("url", s.url)
+                        .put("snippet", s.snippet)
+                )
+            }
             val obj = JSONObject()
                 .put("id", msg.id)
                 .put("role", msg.role)
@@ -1046,6 +1128,11 @@ object LeadStore {
                 .put("audioPath", msg.audioPath)
                 .put("usedModel", msg.usedModel)
                 .put("usedProvider", msg.usedProvider)
+                .put("modeTag", msg.modeTag)
+                .put("errorText", msg.errorText)
+                .put("failedPrompt", msg.failedPrompt)
+                .put("sources", sourcesArr)
+                .put("warningTag", msg.warningTag)
                 .put("timestampMs", msg.timestampMs)
             arr.put(obj)
         }
