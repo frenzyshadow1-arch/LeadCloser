@@ -168,6 +168,8 @@ import com.leadcloser.app.SupportedPlatforms
 import com.leadcloser.app.VoiceGenClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -1090,6 +1092,7 @@ private fun ChatScreen(
 
     var plusMenuExpanded by remember { mutableStateOf(false) }
     var deepResearchMode by remember { mutableStateOf(false) }
+    var planMode by remember { mutableStateOf(false) }
     var attachedImageBase64 by remember { mutableStateOf<String?>(null) }
     var attachedImageLabel by remember { mutableStateOf("") }
     var attachedFileText by remember { mutableStateOf<String?>(null) }
@@ -1176,6 +1179,7 @@ private fun ChatScreen(
         }
 
         val displayMsg = buildString {
+            if (planMode) append("[Plan Mode] ")
             if (deepResearchMode) append("[Deep Research] ")
             if (attachedImageLabel.isNotBlank()) append("[$attachedImageLabel] ")
             if (attachedFileLabel.isNotBlank()) append("[$attachedFileLabel] ")
@@ -1190,6 +1194,7 @@ private fun ChatScreen(
         val imgB64 = attachedImageBase64
         val docText = attachedFileText
         val useDeepResearch = deepResearchMode
+        val usePlanMode = planMode
 
         attachedImageBase64 = null
         attachedImageLabel = ""
@@ -1208,6 +1213,7 @@ private fun ChatScreen(
                 conversation = conversationSnapshot,
                 enableThinking = activeSettings.thinkMode,
                 deepResearch = useDeepResearch,
+                planMode = usePlanMode,
                 attachedImageBase64 = imgB64,
                 attachedFileText = docText,
                 context = context
@@ -1599,6 +1605,15 @@ private fun ChatScreen(
                                 onClick = {
                                     plusMenuExpanded = false
                                     chatFileLauncher.launch("text/*")
+                                }
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Bronze) },
+                                text = { Text(if (planMode) "Turn Off Plan Mode" else "Plan Mode (Best Effort)", fontSize = 13.sp) },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    planMode = !planMode
+                                    onNotify(if (planMode) "Plan Mode ON (Best Effort)" else "Plan Mode OFF")
                                 }
                             )
                             DropdownMenuItem(
@@ -2825,34 +2840,7 @@ private fun SettingsScreen(
                                                 onNotify("Enter API Base URL first")
                                                 return@OutlinedButton
                                             }
-                                            val toCheck = activeKeyModels.take(10)
-                                            val pKey = target.activeProfileKey()
-                                            verifyJob = scope.launch {
-                                                var workingCount = 0
-                                                var stopped429 = false
-                                                for ((idx, m) in toCheck.withIndex()) {
-                                                    verifyProgress = "Checking ${idx + 1}/${toCheck.size}..."
-                                                    val probe = AiClient.verifyModelAccess(target, m.id)
-                                                    if (probe.status == ModelAccessStatus.WORKING) workingCount++
-                                                    LeadStore.updateModelAccessStatus(context, m.id, pKey, probe.status)
-                                                    if (probe.remoteQuota != null) {
-                                                        LeadStore.saveRemoteQuota(context, probe.remoteQuota)
-                                                        LeadStore.recordProfileUsage(context, pKey, 0, probe.remoteQuota)
-                                                    }
-                                                    if (probe.httpCode == 429) {
-                                                        stopped429 = true
-                                                        val waitHint = if (probe.retryAfterSeconds > 0) " (wait ${probe.retryAfterSeconds}s)" else ""
-                                                        onNotify("Stopped: HTTP 429 rate limit$waitHint. Try fewer checks.")
-                                                        break
-                                                    }
-                                                    if (idx < toCheck.lastIndex) delay(2_000L)
-                                                }
-                                                verifyProgress = ""
-                                                verifyJob = null
-                                                if (!stopped429) {
-                                                    onNotify("Verified ${toCheck.size} models: $workingCount working")
-                                                }
-                                            }
+                                            startParallelVerify(target, activeKeyModels)
                                         },
                                         modifier = Modifier.weight(1f),
                                         shape = RoundedCornerShape(8.dp),

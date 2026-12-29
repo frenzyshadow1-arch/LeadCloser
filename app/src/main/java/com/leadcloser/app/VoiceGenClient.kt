@@ -3,24 +3,22 @@ package com.leadcloser.app
 import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
-import kotlin.coroutines.resume
 
 data class VoiceResult(
     val filePath: String,
@@ -29,6 +27,7 @@ data class VoiceResult(
 
 object VoiceGenClient {
     private const val VOICE_DIR_NAME = "voice_notes"
+    private const val USER_AGENT = "LeadCloser-Android/1.0"
 
     private var mediaPlayer: MediaPlayer? = null
     private val _playingPath = MutableStateFlow<String?>(null)
@@ -46,39 +45,69 @@ object VoiceGenClient {
         settings: AppSettings
     ): Result<VoiceResult> = withContext(Dispatchers.IO) {
         val cleanText = text.trim()
-            .replace(Regex("[*#`_]"), "")
+            .replace(Regex("https?://\\S+"), "link")
+            .replace(Regex("[*#`_•]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
             .take(1_200)
         if (cleanText.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Text is empty"))
         }
 
-        // Require Cloud OpenAI-compatible /audio/speech using the active Chat provider key.
-        // Do NOT silently fall back to robotic phone TTS!
-        val cloudBase = settings.apiBaseUrl.trim()
-            .trimEnd('/')
-            .removeSuffix("/chat/completions")
-            .removeSuffix("/models")
-            .removeSuffix("/audio/speech")
-            .trimEnd('/')
-        val cloudKey = settings.apiKey.trim()
+        // 1. Try Cloud /audio/speech on the active key first, then other saved Provider Profiles
+        val candidates = mutableListOf<Triple<String, String, String>>()
+        val seen = mutableSetOf<String>()
 
-        if (cloudBase.isEmpty() || cloudKey.isEmpty()) {
-            return@withContext Result.failure(
-                IllegalStateException("No active Cloud API URL/Key configured for Voice.")
-            )
+        fun addCandidate(baseUrl: String, apiKey: String, label: String) {
+            val cleanBase = baseUrl.trim().trimEnd('/')
+                .removeSuffix("/chat/completions")
+                .removeSuffix("/models")
+                .removeSuffix("/audio/speech")
+                .trimEnd('/')
+            val cleanKey = apiKey.trim()
+            if (cleanBase.isNotEmpty() && cleanKey.isNotEmpty() && seen.add("$cleanBase|$cleanKey")) {
+                candidates.add(Triple(cleanBase, cleanKey, label.ifBlank { "Cloud" }))
+            }
         }
 
-        val cloudResult = runCatching {
-            callCloudTts(
-                context = context,
-                endpoint = "$cloudBase/audio/speech",
-                apiKey = cloudKey,
-                model = settings.ttsModel.ifBlank { "tts-1" },
-                voice = settings.ttsVoice.ifBlank { "alloy" },
-                text = cleanText
-            )
+        addCandidate(
+            settings.apiBaseUrl,
+            settings.apiKey,
+            settings.detectedProvider.ifBlank { ProviderDetector.detectCompany(settings.apiBaseUrl, settings.apiKey) }
+        )
+        LeadStore.refreshProfiles(context).forEach { p ->
+            addCandidate(p.baseUrl, p.apiKey, p.detectedCompany.ifBlank { p.name })
         }
-        return@withContext cloudResult
+
+        for ((base, key, label) in candidates) {
+            val cloudResult = runCatching {
+                callCloudTts(
+                    context = context,
+                    endpoint = "$base/audio/speech",
+                    apiKey = key,
+                    model = settings.ttsModel.ifBlank { "tts-1" },
+                    voice = settings.ttsVoice.ifBlank { "alloy" },
+                    text = cleanText,
+                    sourceLabel = "$label Cloud TTS"
+                )
+            }
+            if (cloudResult.isSuccess) {
+                return@withContext cloudResult
+            }
+        }
+
+        // 2. Free Cloud Hindi/Hinglish Neural-style TTS fallback (zero key required, way cleaner than offline phone TTS)
+        val freeCloudResult = runCatching {
+            callFreeCloudHindiTts(context, cleanText)
+        }
+        if (freeCloudResult.isSuccess) {
+            return@withContext freeCloudResult
+        }
+
+        Result.failure(
+            freeCloudResult.exceptionOrNull()
+                ?: IllegalStateException("No Cloud TTS provider available and free cloud voice failed.")
+        )
     }
 
     private fun callCloudTts(
@@ -87,7 +116,8 @@ object VoiceGenClient {
         apiKey: String,
         model: String,
         voice: String,
-        text: String
+        text: String,
+        sourceLabel: String
     ): VoiceResult {
         val payload = JSONObject().apply {
             put("model", model)
@@ -100,10 +130,10 @@ object VoiceGenClient {
         val bytes = try {
             connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 45_000
+                connectTimeout = 10_000
+                readTimeout = 30_000
                 doOutput = true
-                setRequestProperty("User-Agent", "LeadCloser-Android/1.0")
+                setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Authorization", "Bearer $apiKey")
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "audio/mpeg")
@@ -114,13 +144,11 @@ object VoiceGenClient {
             }
             val code = connection.responseCode
             if (code !in 200..299) {
-                val errBody = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty().take(140)
-                throw IllegalStateException("Cloud TTS HTTP $code: ${errBody.ifBlank { "not supported by this provider" }}")
+                throw IllegalStateException("Cloud TTS HTTP $code")
             }
             val cType = connection.contentType.orEmpty().lowercase(Locale.US)
             if (cType.contains("json")) {
-                val errBody = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.take(140)
-                throw IllegalStateException("Cloud TTS returned JSON: $errBody")
+                throw IllegalStateException("Cloud TTS returned JSON instead of audio")
             }
             connection.inputStream.use { it.readBytes() }
         } finally {
@@ -136,64 +164,72 @@ object VoiceGenClient {
             it.write(bytes)
             it.flush()
         }
-        return VoiceResult(filePath = outFile.absolutePath, source = "Cloud TTS")
+        return VoiceResult(filePath = outFile.absolutePath, source = sourceLabel)
     }
 
-    private suspend fun synthesizeWithAndroidTts(
-        context: Context,
-        text: String
-    ): Result<VoiceResult> = suspendCancellableCoroutine { cont ->
-        val outFile = File(voiceDir(context), "voice_${UUID.randomUUID().toString().take(8)}.wav")
-        var ttsRef: TextToSpeech? = null
-        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+    private fun callFreeCloudHindiTts(context: Context, text: String): VoiceResult {
+        val chunks = splitIntoChunks(text, maxLen = 175)
+        val combined = ByteArrayOutputStream()
 
-        fun done(result: Result<VoiceResult>) {
-            if (finished.compareAndSet(false, true)) {
-                runCatching { ttsRef?.shutdown() }
-                if (cont.isActive) cont.resume(result)
-            }
-        }
-
-        ttsRef = TextToSpeech(context) { status ->
-            if (status != TextToSpeech.SUCCESS) {
-                done(Result.failure(IllegalStateException("Android TTS init failed")))
-                return@TextToSpeech
-            }
-            val tts = ttsRef ?: run {
-                done(Result.failure(IllegalStateException("TTS unavailable")))
-                return@TextToSpeech
-            }
-            val hiRes = tts.setLanguage(Locale("hi", "IN"))
-            if (hiRes == TextToSpeech.LANG_MISSING_DATA || hiRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                tts.setLanguage(Locale("en", "IN"))
-            }
-
-            val utteranceId = UUID.randomUUID().toString()
-            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(id: String?) {}
-                override fun onDone(id: String?) {
-                    if (outFile.exists() && outFile.length() > 0L) {
-                        done(Result.success(VoiceResult(outFile.absolutePath, "Device TTS")))
-                    } else {
-                        done(Result.failure(IllegalStateException("TTS output file empty")))
-                    }
+        for (chunk in chunks) {
+            val encoded = URLEncoder.encode(chunk, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=hi&q=$encoded"
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 20_000
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                    )
+                    setRequestProperty("Accept", "audio/mpeg")
                 }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(id: String?) {
-                    done(Result.failure(IllegalStateException("TTS synthesis failed")))
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("Free Cloud Voice HTTP $code")
                 }
-            })
-
-            val synthStatus = tts.synthesizeToFile(text, null, outFile, utteranceId)
-            if (synthStatus != TextToSpeech.SUCCESS) {
-                done(Result.failure(IllegalStateException("TTS synthesizeToFile failed")))
+                conn.inputStream.use { input ->
+                    val part = input.readBytes()
+                    if (part.isNotEmpty()) combined.write(part)
+                }
+            } finally {
+                conn?.disconnect()
             }
         }
 
-        cont.invokeOnCancellation {
-            runCatching { ttsRef?.shutdown() }
+        val audioBytes = combined.toByteArray()
+        if (audioBytes.size < 256) {
+            throw IllegalStateException("Free Cloud Voice returned empty audio")
         }
+
+        val outFile = File(voiceDir(context), "voice_${UUID.randomUUID().toString().take(8)}.mp3")
+        FileOutputStream(outFile).use {
+            it.write(audioBytes)
+            it.flush()
+        }
+        return VoiceResult(filePath = outFile.absolutePath, source = "Cloud Hindi Voice")
+    }
+
+    private fun splitIntoChunks(text: String, maxLen: Int): List<String> {
+        if (text.length <= maxLen) return listOf(text)
+        val words = text.split(" ")
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        for (word in words) {
+            if (current.isEmpty()) {
+                current.append(word.take(maxLen))
+            } else if (current.length + 1 + word.length <= maxLen) {
+                current.append(" ").append(word)
+            } else {
+                chunks.add(current.toString())
+                current.clear()
+                current.append(word.take(maxLen))
+            }
+        }
+        if (current.isNotEmpty()) chunks.add(current.toString())
+        return chunks.take(7)
     }
 
     fun togglePlay(filePath: String, onError: (String) -> Unit = {}) {
@@ -241,9 +277,8 @@ object VoiceGenClient {
             "${context.packageName}.fileprovider",
             file
         )
-        val mime = if (file.extension.equals("mp3", ignoreCase = true)) "audio/mpeg" else "audio/wav"
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
+            type = "audio/mpeg"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }

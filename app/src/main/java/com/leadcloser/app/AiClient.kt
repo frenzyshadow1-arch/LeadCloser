@@ -246,6 +246,7 @@ object AiClient {
         conversation: List<ChatMessage>,
         enableThinking: Boolean,
         deepResearch: Boolean = false,
+        planMode: Boolean = false,
         attachedImageBase64: String? = null,
         attachedImageMime: String = "image/jpeg",
         attachedFileText: String? = null,
@@ -261,6 +262,13 @@ object AiClient {
             "Pricing info not yet configured in Settings."
         }
 
+        val planRule = if (planMode) {
+            """
+            PLAN MODE IS ON (GIVE YOUR ABSOLUTE BEST):
+            Deliver your highest-quality, best-in-class master plan. Break down the exact goal, step-by-step execution plan, best recommendations, potential mistakes/edge cases to avoid, exact ready-to-send Hinglish scripts, pricing/conversion tactics, and a clear next-step checklist.
+            """.trimIndent()
+        } else ""
+
         val researchRule = if (deepResearch) {
             """
             DEEP RESEARCH MODE IS ON:
@@ -273,6 +281,7 @@ object AiClient {
             Demo link: ${settings.demoUrl}
             $handleNote
             $pricingNote
+            $planRule
             $researchRule
             Help draft polite, persuasive Hinglish replies, handle price objections, write follow-ups, and close deals concisely.
 
@@ -351,8 +360,8 @@ object AiClient {
             val response = callChatCompletions(
                 settings = candidate.settings,
                 messages = messagesArray,
-                temperature = if (deepResearch) 0.4 else 0.5,
-                enableThinking = enableThinking || deepResearch
+                temperature = if (deepResearch || planMode) 0.4 else 0.5,
+                enableThinking = enableThinking || deepResearch || planMode
             )
             usedModel = candidate.modelId
             usedProvider = candidate.providerLabel
