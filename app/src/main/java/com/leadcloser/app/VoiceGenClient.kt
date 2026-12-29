@@ -52,7 +52,8 @@ object VoiceGenClient {
             return@withContext Result.failure(IllegalArgumentException("Text is empty"))
         }
 
-        // 1. Reuse the active Chat provider's Base URL & API Key for /audio/speech
+        // Require Cloud OpenAI-compatible /audio/speech using the active Chat provider key.
+        // Do NOT silently fall back to robotic phone TTS!
         val cloudBase = settings.apiBaseUrl.trim()
             .trimEnd('/')
             .removeSuffix("/chat/completions")
@@ -61,24 +62,23 @@ object VoiceGenClient {
             .trimEnd('/')
         val cloudKey = settings.apiKey.trim()
 
-        if (cloudBase.isNotEmpty() && cloudKey.isNotEmpty()) {
-            val cloudResult = runCatching {
-                callCloudTts(
-                    context = context,
-                    endpoint = "$cloudBase/audio/speech",
-                    apiKey = cloudKey,
-                    model = settings.ttsModel.ifBlank { "tts-1" },
-                    voice = settings.ttsVoice.ifBlank { "alloy" },
-                    text = cleanText
-                )
-            }
-            if (cloudResult.isSuccess) {
-                return@withContext cloudResult
-            }
+        if (cloudBase.isEmpty() || cloudKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("No active Cloud API URL/Key configured for Voice.")
+            )
         }
 
-        // 2. Fallback to Android built-in TextToSpeech (offline, zero tokens)
-        synthesizeWithAndroidTts(context.applicationContext, cleanText)
+        val cloudResult = runCatching {
+            callCloudTts(
+                context = context,
+                endpoint = "$cloudBase/audio/speech",
+                apiKey = cloudKey,
+                model = settings.ttsModel.ifBlank { "tts-1" },
+                voice = settings.ttsVoice.ifBlank { "alloy" },
+                text = cleanText
+            )
+        }
+        return@withContext cloudResult
     }
 
     private fun callCloudTts(
@@ -103,6 +103,7 @@ object VoiceGenClient {
                 connectTimeout = 15_000
                 readTimeout = 45_000
                 doOutput = true
+                setRequestProperty("User-Agent", "LeadCloser-Android/1.0")
                 setRequestProperty("Authorization", "Bearer $apiKey")
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Accept", "audio/mpeg")
@@ -113,11 +114,13 @@ object VoiceGenClient {
             }
             val code = connection.responseCode
             if (code !in 200..299) {
-                throw IllegalStateException("Cloud TTS HTTP $code")
+                val errBody = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty().take(140)
+                throw IllegalStateException("Cloud TTS HTTP $code: ${errBody.ifBlank { "not supported by this provider" }}")
             }
             val cType = connection.contentType.orEmpty().lowercase(Locale.US)
             if (cType.contains("json")) {
-                throw IllegalStateException("Cloud TTS returned JSON instead of audio")
+                val errBody = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.take(140)
+                throw IllegalStateException("Cloud TTS returned JSON: $errBody")
             }
             connection.inputStream.use { it.readBytes() }
         } finally {

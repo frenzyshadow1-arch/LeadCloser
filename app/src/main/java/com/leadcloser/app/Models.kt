@@ -73,7 +73,9 @@ data class AppAction(
     val value: String = "",
     val prompt: String = "",
     val style: String = "",
-    val aspect: String = ""
+    val aspect: String = "",
+    val sender: String = "",
+    val delaySeconds: Int = -1
 )
 
 data class RemoteQuotaSnapshot(
@@ -105,9 +107,9 @@ data class ProfileQuotaStats(
 
     fun smartPillLabel(): String = when {
         balanceLabel.isNotBlank() -> balanceLabel
-        remainingTokens != null -> "${QuotaStats.formatCompact(remainingTokens)} left"
-        remainingRequests != null -> "${remainingRequests} rpm"
-        else -> "Used: ${QuotaStats.formatCompact(usedTokens)}"
+        remainingTokens != null -> "${QuotaStats.formatCompact(remainingTokens)} tok left"
+        remainingRequests != null -> "${remainingRequests} req left"
+        else -> "Local: ${QuotaStats.formatCompact(usedTokens)}"
     }
 }
 
@@ -175,7 +177,7 @@ data class AppSettings(
             IMAGE_PROVIDER_CLOUDFLARE to "Cloudflare AI",
             IMAGE_PROVIDER_OPENAI to "OpenAI-Compatible"
         )
-        val REPLY_DELAY_OPTIONS = listOf(0, 15, 30, 60, 120)
+        val REPLY_DELAY_OPTIONS = listOf(0, 10, 15, 30, 60, 120)
 
         fun formatDelayLabel(seconds: Int): String = when (seconds) {
             0 -> "Instant (0s)"

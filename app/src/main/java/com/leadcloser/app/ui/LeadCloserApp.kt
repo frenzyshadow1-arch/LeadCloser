@@ -344,6 +344,29 @@ fun LeadCloserApp() {
                         appliedLabels.add("Reply delay: ${AppSettings.formatDelayLabel(valid)}")
                     }
                 }
+                "send_reply" -> {
+                    val replyText = act.value.trim()
+                    if (replyText.isNotEmpty()) {
+                        val allLeads = LeadStore.refreshLeads(context)
+                        val targetLead = if (act.sender.isNotBlank() && !act.sender.equals("LATEST", ignoreCase = true)) {
+                            allLeads.firstOrNull { it.sender.contains(act.sender, ignoreCase = true) }
+                        } else null
+                        val resolvedLead = targetLead ?: allLeads.firstOrNull()
+                        if (resolvedLead != null) {
+                            val delayOverride = if (act.delaySeconds >= 0) act.delaySeconds else current.replyDelaySeconds
+                            DirectReplyManager.scheduleOrSend(
+                                context = context,
+                                lead = resolvedLead,
+                                text = replyText,
+                                delaySecondsOverride = delayOverride
+                            ) { msg -> showMessage(msg) }
+                            val labelDelay = if (delayOverride <= 0) "now" else "in ${delayOverride}s"
+                            appliedLabels.add("Reply queued $labelDelay → ${resolvedLead.sender}")
+                        } else {
+                            appliedLabels.add("No lead found to reply")
+                        }
+                    }
+                }
                 "generate_photo" -> {
                     if (act.prompt.isNotBlank() || act.value.isNotBlank()) {
                         photoActions.add(act)
@@ -2863,7 +2886,17 @@ private fun SettingsScreen(
                                     )
                                 }
 
-                                visibleModels.take(30).forEach { m ->
+                                val workingModels = visibleModels.filter { it.accessStatus == ModelAccessStatus.WORKING }
+                                val paidOrErrorModels = visibleModels.filter {
+                                    it.accessStatus == ModelAccessStatus.CREDITS_REQUIRED ||
+                                        it.accessStatus == ModelAccessStatus.RATE_LIMITED ||
+                                        it.accessStatus == ModelAccessStatus.NO_ACCESS ||
+                                        it.accessStatus == ModelAccessStatus.ERROR
+                                }
+                                val uncheckedModels = visibleModels.filter { it.accessStatus == ModelAccessStatus.UNKNOWN }
+
+                                @Composable
+                                fun ModelRowItem(m: ModelInfo) {
                                     val selected = m.id == model
                                     Surface(
                                         onClick = {
@@ -2883,8 +2916,8 @@ private fun SettingsScreen(
                                             Text(m.id, fontSize = 12.sp, color = InkDark, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                             Spacer(Modifier.width(6.dp))
                                             val (bg, fg, labelText) = when (m.accessStatus) {
-                                                ModelAccessStatus.WORKING -> Triple(SuccessGreenSoft, SuccessGreen, "Working")
-                                                ModelAccessStatus.CREDITS_REQUIRED -> Triple(BronzeSoft, Bronze, "Credits")
+                                                ModelAccessStatus.WORKING -> Triple(SuccessGreenSoft, SuccessGreen, "200 OK")
+                                                ModelAccessStatus.CREDITS_REQUIRED -> Triple(BronzeSoft, Bronze, "Paid / 402")
                                                 ModelAccessStatus.RATE_LIMITED -> Triple(Color(0xFFFFF3E0), Color(0xFFE65100), "429 Wait")
                                                 ModelAccessStatus.NO_ACCESS -> Triple(Color(0xFFFBE9E7), ErrorRed, "No Access")
                                                 ModelAccessStatus.ERROR -> Triple(Color(0xFFFBE9E7), ErrorRed, "Error")
@@ -2895,6 +2928,21 @@ private fun SettingsScreen(
                                             }
                                         }
                                     }
+                                }
+
+                                if (workingModels.isNotEmpty()) {
+                                    Text("Working / Free (200 OK) · ${workingModels.size}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = SuccessGreen)
+                                    workingModels.take(15).forEach { ModelRowItem(it) }
+                                }
+                                if (paidOrErrorModels.isNotEmpty()) {
+                                    HorizontalDivider(color = BronzeDividerColor)
+                                    Text("Paid / Quota / Unavailable · ${paidOrErrorModels.size}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Bronze)
+                                    paidOrErrorModels.take(15).forEach { ModelRowItem(it) }
+                                }
+                                if (uncheckedModels.isNotEmpty()) {
+                                    HorizontalDivider(color = HairlineBorder)
+                                    Text("Unchecked · ${uncheckedModels.size}", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = InkMuted)
+                                    uncheckedModels.take(15).forEach { ModelRowItem(it) }
                                 }
                             }
                         }
@@ -3067,19 +3115,27 @@ private fun SettingsScreen(
                             if (remoteQuota?.isAutoDetected == true) {
                                 Surface(color = ForestGreenSoft, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text("Live Provider Quota (${remoteQuota.source})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ForestGreen)
+                                        Text("Server-Side Key Quota (${remoteQuota.source})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ForestGreen)
+                                        Text("Synced from server — includes usage across other apps & reinstalls.", fontSize = 10.sp, color = InkMuted)
                                         if (remoteQuota.balanceLabel.isNotBlank()) {
-                                            Text("Balance: ${remoteQuota.balanceLabel}", fontSize = 12.sp, color = InkDark)
+                                            Text("Balance / Usage: ${remoteQuota.balanceLabel}", fontSize = 12.sp, color = InkDark)
                                         }
                                         if (remoteQuota.remainingTokens != null) {
                                             val limitStr = remoteQuota.limitTokens?.let { " / ${QuotaStats.formatCompact(it)}" }.orEmpty()
                                             Text("Tokens remaining: ${QuotaStats.formatCompact(remoteQuota.remainingTokens)}$limitStr", fontSize = 12.sp, color = InkDark)
                                         }
                                         if (remoteQuota.remainingRequests != null) {
-                                            Text("Requests remaining: ${remoteQuota.remainingRequests}", fontSize = 12.sp, color = InkDark)
+                                            val reqLimitStr = remoteQuota.limitRequests?.let { " / $it" }.orEmpty()
+                                            Text("Requests remaining: ${remoteQuota.remainingRequests}$reqLimitStr", fontSize = 12.sp, color = InkDark)
                                         }
                                     }
                                 }
+                            } else {
+                                Text(
+                                    text = "Local only (this provider does not expose global key usage headers or /auth/key).",
+                                    fontSize = 11.sp,
+                                    color = InkMuted
+                                )
                             }
 
                             LinearProgressIndicator(

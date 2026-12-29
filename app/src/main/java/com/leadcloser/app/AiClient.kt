@@ -288,10 +288,12 @@ object AiClient {
             - set_model (value = exact model id or "auto")
             - set_quota (value = total quota integer tokens, e.g. "5000000")
             - reset_quota (value = "true")
-            - set_reply_delay (value = seconds: "0", "15", "30", "60", or "120")
+            - set_reply_delay (value = seconds: "0", "10", "15", "30", "60", or "120")
+            - send_reply (special schema: {"action":"send_reply","sender":"client name or LATEST","value":"reply text","delay_seconds":"10"})
+              When the user asks to send/reply directly to a client notification (e.g. "10 second me reply kar do" or "Rahul ko reply bhejo"), emit send_reply!
             - generate_photo (special schema: {"action":"generate_photo","prompt":"detailed English image prompt","style":"Boutique Product","aspect":"3:4"})
               Allowed styles: "Boutique Product", "Catalog", "Model Wear", "Promo Graphics". Allowed aspects: "3:4", "1:1".
-            Never include <APP_ACTION> unless the user asked to update a setting or generate a photo.
+            Never include <APP_ACTION> unless the user asked to update a setting, send a reply, or generate a photo.
         """.trimIndent()
 
         val recent = conversation.takeLast(14)
@@ -375,8 +377,11 @@ object AiClient {
                         val prompt = obj.optString("prompt").trim()
                         val style = obj.optString("style").trim()
                         val aspect = obj.optString("aspect").trim()
+                        val sender = obj.optString("sender").trim()
+                        val delayRaw = obj.optString("delay_seconds", "").trim()
+                        val delaySec = delayRaw.filter { it.isDigit() }.toIntOrNull() ?: -1
                         if (action.isNotEmpty()) {
-                            parsedActions.add(AppAction(action, value, prompt, style, aspect))
+                            parsedActions.add(AppAction(action, value, prompt, style, aspect, sender, delaySec))
                         }
                     }
                 }
@@ -629,32 +634,34 @@ object AiClient {
         apiKey: String,
         detectedProvider: String
     ): RemoteQuotaSnapshot? {
-        if (apiKey.isBlank()) return null
-        val isOpenRouter = detectedProvider.equals("OpenRouter", ignoreCase = true) ||
-            rootBase.contains("openrouter.ai", ignoreCase = true)
-        if (!isOpenRouter) return null
+        if (apiKey.isBlank() || rootBase.isBlank()) return null
 
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL("$rootBase/auth/key").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 5_000
-                readTimeout = 6_000
+                connectTimeout = 4_000
+                readTimeout = 5_000
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Authorization", "Bearer $apiKey")
             }
             val code = connection.responseCode
-            val headerQuota = extractQuotaFromHeaders(connection, "OpenRouter")
+            val headerQuota = extractQuotaFromHeaders(connection, detectedProvider.ifBlank { "Server" })
             if (code !in 200..299) return headerQuota
 
             val body = BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use { it.readText() }
-            val data = JSONObject(body).optJSONObject("data") ?: return headerQuota
+            val root = runCatching { JSONObject(body) }.getOrNull() ?: return headerQuota
+            val data = root.optJSONObject("data") ?: root
+
             val limit = if (data.isNull("limit")) null else data.optDouble("limit", Double.NaN)
             val usage = data.optDouble("usage", Double.NaN)
-            val remaining = if (limit != null && !limit.isNaN() && !usage.isNaN()) {
-                (limit - usage).coerceAtLeast(0.0)
-            } else null
+            val limitRemaining = if (data.isNull("limit_remaining")) null else data.optDouble("limit_remaining", Double.NaN)
+            val remaining = when {
+                limitRemaining != null && !limitRemaining.isNaN() -> limitRemaining.coerceAtLeast(0.0)
+                limit != null && !limit.isNaN() && !usage.isNaN() -> (limit - usage).coerceAtLeast(0.0)
+                else -> null
+            }
 
             val label = when {
                 remaining != null -> "$${String.format(Locale.US, "%.2f", remaining)} left"
@@ -665,7 +672,7 @@ object AiClient {
             if (label.isEmpty() && headerQuota == null) return null
             RemoteQuotaSnapshot(
                 isAutoDetected = true,
-                source = "OpenRouter /auth/key",
+                source = "$detectedProvider /auth/key",
                 remainingTokens = headerQuota?.remainingTokens,
                 limitTokens = headerQuota?.limitTokens,
                 remainingRequests = headerQuota?.remainingRequests,
