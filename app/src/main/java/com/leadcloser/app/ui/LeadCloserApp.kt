@@ -1799,9 +1799,14 @@ private fun ChatBubble(
                 bottomEnd = if (isUser) 4.dp else 14.dp
             ),
             border = if (isUser) null else BorderStroke(1.dp, HairlineBorder),
-            modifier = Modifier.widthIn(max = 310.dp)
+            modifier = Modifier
+                .padding(
+                    start = if (isUser) 44.dp else 0.dp,
+                    end = if (isUser) 0.dp else 20.dp
+                )
+                .widthIn(max = 330.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (extractedHtml != null && auditReport != null) {
                     val scoreBg = if (auditReport.score >= 80) SuccessGreenSoft else BronzeSoft
                     val scoreFg = if (auditReport.score >= 80) SuccessGreen else Bronze
@@ -1875,13 +1880,15 @@ private fun ChatBubble(
                         Text(
                             text = message.content,
                             color = Color.White,
-                            fontSize = 14.sp
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp
                         )
                     } else {
                         Text(
                             text = remember(message.content) { formatBasicMarkdown(message.content) },
                             color = InkDark,
-                            fontSize = 14.sp
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp
                         )
                     }
                 }
