@@ -48,10 +48,17 @@ class LeadNotificationListener : NotificationListenerService() {
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val extras = notification.extras ?: return
-        val ownHandles = LeadStore.loadSettings(applicationContext).parsedOwnHandles()
+        val settings = LeadStore.loadSettings(applicationContext)
+        val ownHandles = settings.parsedOwnHandles()
 
+        val isGroupChat = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
         val extracted = extractSenderAndText(extras, ownHandles) ?: return
         if (isNoiseMessage(extracted.text)) return
+
+        val savedLeads = LeadStore.leadsFlow.value
+        if (!ClientReplyFilter.shouldProcess(extracted.sender, extracted.text, isGroupChat, settings, savedLeads)) {
+            return
+        }
 
         val pendingIntent = notification.contentIntent
         val replyAction = DirectReplyManager.extractReplyAction(notification)

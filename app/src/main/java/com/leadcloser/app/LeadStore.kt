@@ -57,6 +57,9 @@ object LeadStore {
     private const val KEY_TTS_SPEED = "tts_speed"
     private const val KEY_SEARCH_PROVIDER_URL = "search_provider_url"
     private const val KEY_SEARCH_API_KEY = "search_api_key"
+    private const val KEY_PERSONAL_BLOCKLIST = "personal_blocklist"
+    private const val KEY_CLIENT_KEYWORDS = "client_keywords"
+    private const val KEY_CONFIRM_BEFORE_SEND = "confirm_before_send"
 
     private const val KEY_TOTAL_QUOTA = "quota_total"
     private const val KEY_USED_TOKENS = "quota_used"
@@ -1144,5 +1147,70 @@ object LeadStore {
             arr.put(obj)
         }
         prefs(context).edit().putString(KEY_CHAT, arr.toString()).apply()
+    }
+
+    fun exportFullBackupJson(context: Context, includeApiKeys: Boolean = false): String {
+        val s = loadSettings(context)
+        val root = JSONObject()
+        val business = JSONObject()
+            .put("demoUrl", s.demoUrl)
+            .put("ownHandles", s.ownHandles)
+            .put("pricingInfo", s.pricingInfo)
+            .put("personalBlocklist", s.personalBlocklist)
+            .put("clientKeywords", s.clientKeywords)
+            .put("confirmBeforeSend", s.confirmBeforeSend)
+        root.put("business", business)
+
+        val profilesArr = JSONArray()
+        refreshProfiles(context).forEach { p ->
+            profilesArr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("baseUrl", p.baseUrl)
+                    .put("apiKey", if (includeApiKeys) p.apiKey else "")
+                    .put("detectedCompany", p.detectedCompany)
+            )
+        }
+        root.put("profiles", profilesArr)
+
+        val leadsRaw = prefs(context).getString(KEY_LEADS, "[]") ?: "[]"
+        root.put("leads", runCatching { JSONArray(leadsRaw) }.getOrDefault(JSONArray()))
+
+        val demosRaw = prefs(context).getString(KEY_DEMOS, "[]") ?: "[]"
+        root.put("demos", runCatching { JSONArray(demosRaw) }.getOrDefault(JSONArray()))
+
+        return root.toString(2)
+    }
+
+    fun importFullBackupJson(context: Context, rawJson: String): Result<String> = runCatching {
+        val root = JSONObject(rawJson)
+        var imported = 0
+        root.optJSONObject("business")?.let { b ->
+            val current = loadSettings(context)
+            saveSettings(
+                context,
+                current.copy(
+                    demoUrl = b.optString("demoUrl", current.demoUrl),
+                    ownHandles = b.optString("ownHandles", current.ownHandles),
+                    pricingInfo = b.optString("pricingInfo", current.pricingInfo),
+                    personalBlocklist = b.optString("personalBlocklist", current.personalBlocklist),
+                    clientKeywords = b.optString("clientKeywords", current.clientKeywords),
+                    confirmBeforeSend = b.optBoolean("confirmBeforeSend", current.confirmBeforeSend)
+                )
+            )
+            imported++
+        }
+        root.optJSONArray("leads")?.let { arr ->
+            prefs(context).edit().putString(KEY_LEADS, arr.toString()).apply()
+            refreshLeads(context)
+            imported += arr.length()
+        }
+        root.optJSONArray("demos")?.let { arr ->
+            prefs(context).edit().putString(KEY_DEMOS, arr.toString()).apply()
+            refreshDemos(context)
+            imported += arr.length()
+        }
+        "Imported backup ($imported items)"
     }
 }

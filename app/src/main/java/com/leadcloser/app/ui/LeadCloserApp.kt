@@ -151,6 +151,8 @@ import com.leadcloser.app.CloudMicRecorder
 import com.leadcloser.app.DemoAsset
 import com.leadcloser.app.DemoHtmlTools
 import com.leadcloser.app.FollowUpReminderReceiver
+import com.leadcloser.app.ChatMode
+import com.leadcloser.app.DebugLogStore
 import com.leadcloser.app.DirectReplyManager
 import com.leadcloser.app.ImageGenClient
 import android.webkit.ConsoleMessage
@@ -296,6 +298,13 @@ fun LeadCloserApp() {
             .takeLast(6)
             .joinToString("\n") { "- $it" }
         chatDraft = "Client inquiry on ${lead.platform} from \"${lead.sender}\":\n$history\n\nBest closing reply draft karo (short, polite Hinglish)."
+        selectedTab = AppTab.CHAT.ordinal
+    }
+
+    fun makeDemoForLead(lead: LeadItem) {
+        val current = LeadStore.loadSettings(context)
+        LeadStore.saveSettings(context, current.copy(chatMode = ChatMode.THINK, thinkLevel = ThinkLevel.HIGH, thinkMode = true))
+        chatDraft = "Build a polished mobile-first single-file HTML demo website for client \"${lead.sender}\" (${lead.platform}). Requirement: ${lead.message}. Include Warm Ivory/Bronze/Forest Green luxury styling, product/service cards, and a WhatsApp inquiry button."
         selectedTab = AppTab.CHAT.ordinal
     }
 
@@ -551,6 +560,7 @@ fun LeadCloserApp() {
                     onCopyDemo = { url -> copyText("Demo Link", url) },
                     onOpenExternalChat = ::openExternalChat,
                     onOpenAiChat = ::openAiChatForLead,
+                    onMakeDemo = ::makeDemoForLead,
                     onStatusChange = { leadId, status ->
                         LeadStore.updateLeadStatus(context, leadId, status)
                         showMessage("Moved to ${status.label}")
@@ -637,6 +647,7 @@ private fun LeadsScreen(
     onCopyDemo: (String) -> Unit,
     onOpenExternalChat: (LeadItem) -> Unit,
     onOpenAiChat: (LeadItem) -> Unit,
+    onMakeDemo: (LeadItem) -> Unit = {},
     onStatusChange: (String, LeadStatus) -> Unit,
     onDeleteLead: (String) -> Unit
 ) {
@@ -665,6 +676,7 @@ private fun LeadsScreen(
                 onCopyDemo = onCopyDemo,
                 onOpenExternalChat = { onOpenExternalChat(lead) },
                 onOpenAiChat = { onOpenAiChat(lead) },
+                onMakeDemo = { onMakeDemo(lead) },
                 onStatusChange = { status -> onStatusChange(lead.id, status) },
                 onDelete = { onDeleteLead(lead.id) }
             )
@@ -685,6 +697,7 @@ private fun LeadCard(
     onCopyDemo: (String) -> Unit,
     onOpenExternalChat: () -> Unit,
     onOpenAiChat: () -> Unit,
+    onMakeDemo: () -> Unit = {},
     onStatusChange: (LeadStatus) -> Unit,
     onDelete: () -> Unit
 ) {
@@ -896,6 +909,12 @@ private fun LeadCard(
                     Text("Open Chat", fontSize = 13.sp)
                 }
 
+                OutlinedButton(
+                    onClick = onMakeDemo,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp)
+                ) { Text("Make Demo", fontSize = 10.sp) }
                 OutlinedButton(
                     onClick = onOpenAiChat,
                     modifier = Modifier.weight(1f),
@@ -2744,6 +2763,167 @@ private fun SettingsScreen(
                 }
 
                 SettingsSection.AUTOMATION -> {
+                    val debugLogs by DebugLogStore.logsFlow.collectAsState()
+                    var personalBlocklist by remember(settings.personalBlocklist) { mutableStateOf(settings.personalBlocklist) }
+                    var clientKeywords by remember(settings.clientKeywords) { mutableStateOf(settings.clientKeywords) }
+                    var confirmBeforeSend by remember(settings.confirmBeforeSend) { mutableStateOf(settings.confirmBeforeSend) }
+                    var includeKeysInBackup by remember { mutableStateOf(false) }
+                    var showBackupImport by remember { mutableStateOf(false) }
+                    var backupImportText by remember { mutableStateOf("") }
+
+                    LaunchedEffect(Unit) { DebugLogStore.refresh(context) }
+
+                    if (showBackupImport) {
+                        AlertDialog(
+                            onDismissRequest = { showBackupImport = false },
+                            containerColor = CardSurface,
+                            title = { Text("Import Backup JSON", color = ForestGreen, fontWeight = FontWeight.Bold) },
+                            text = {
+                                OutlinedTextField(
+                                    value = backupImportText,
+                                    onValueChange = { backupImportText = it },
+                                    minLines = 4,
+                                    maxLines = 8,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        LeadStore.importFullBackupJson(context, backupImportText)
+                                            .onSuccess { msg ->
+                                                onNotify(msg)
+                                                showBackupImport = false
+                                                backupImportText = ""
+                                            }
+                                            .onFailure { onNotify("Invalid backup JSON") }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
+                                ) { Text("Restore") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showBackupImport = false }) { Text("Cancel") }
+                            }
+                        )
+                    }
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Client-Only Auto-Reply Guard", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Text("Strictly ignores group chats and personal contacts. Only triggers for saved Leads or client keywords.", fontSize = 11.sp, color = InkMuted)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Confirm before sending", fontSize = 13.sp, color = InkDark)
+                                Switch(
+                                    checked = confirmBeforeSend,
+                                    onCheckedChange = { checked ->
+                                        confirmBeforeSend = checked
+                                        onSaveSettings(buildCurrentSettings().copy(confirmBeforeSend = checked))
+                                    },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ForestGreen)
+                                )
+                            }
+                            OutlinedTextField(
+                                value = personalBlocklist,
+                                onValueChange = { personalBlocklist = it },
+                                label = { Text("Personal Blocklist (comma-separated)") },
+                                placeholder = { Text("Family/friend names or numbers") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = clientKeywords,
+                                onValueChange = { clientKeywords = it },
+                                label = { Text("Client Keywords (blank = defaults)") },
+                                placeholder = { Text("price, rate, demo, website, order...") },
+                                maxLines = 2,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                onClick = {
+                                    onSaveSettings(
+                                        buildCurrentSettings().copy(
+                                            personalBlocklist = personalBlocklist.trim(),
+                                            clientKeywords = clientKeywords.trim(),
+                                            confirmBeforeSend = confirmBeforeSend
+                                        )
+                                    )
+                                    onNotify("Client guard rules saved")
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Save Guard Rules") }
+                        }
+                    }
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Backup & Restore", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = ForestGreen)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Switch(
+                                    checked = includeKeysInBackup,
+                                    onCheckedChange = { includeKeysInBackup = it },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Bronze)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Include API Keys (OFF by default)", fontSize = 12.sp, color = InkDark)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val json = LeadStore.exportFullBackupJson(context, includeKeysInBackup)
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, json)
+                                        }
+                                        runCatching { context.startActivity(Intent.createChooser(share, "Export LeadCloser Backup")) }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Export JSON", fontSize = 12.sp) }
+                                OutlinedButton(
+                                    onClick = { showBackupImport = true },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Import JSON", fontSize = 12.sp) }
+                            }
+                        }
+                    }
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        border = BorderStroke(1.dp, HairlineBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Last Error / API Log (${debugLogs.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = ForestGreen)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    TextButton(onClick = {
+                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cb.setPrimaryClip(ClipData.newPlainText("Debug Log", debugLogs.joinToString("\n")))
+                                        onNotify("Copied debug log")
+                                    }) { Text("Copy", fontSize = 11.sp) }
+                                    TextButton(onClick = {
+                                        DebugLogStore.clear(context)
+                                        onNotify("Log cleared")
+                                    }) { Text("Clear", fontSize = 11.sp, color = ErrorRed) }
+                                }
+                            }
+                            if (debugLogs.isEmpty()) {
+                                Text("No recent errors logged.", fontSize = 11.sp, color = InkMuted)
+                            } else {
+                                debugLogs.take(8).forEach { line ->
+                                    Text(line, fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = InkDark, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
                     // Direct Reply Delay Timer Card
                     Card(
                         shape = RoundedCornerShape(16.dp),

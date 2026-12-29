@@ -203,7 +203,10 @@ data class AppSettings(
     val ttsModel: String = "tts-1",
     val ttsVoice: String = "alloy",
     val searchProviderUrl: String = "",
-    val searchApiKey: String = ""
+    val searchApiKey: String = "",
+    val personalBlocklist: String = "",
+    val clientKeywords: String = "",
+    val confirmBeforeSend: Boolean = true
 ) {
     fun parsedOwnHandles(): List<String> =
         ownHandles.split(",", "\n")

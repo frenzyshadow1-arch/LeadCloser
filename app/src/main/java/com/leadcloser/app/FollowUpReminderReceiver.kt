@@ -27,7 +27,10 @@ class FollowUpReminderReceiver : BroadcastReceiver() {
         private const val EXTRA_PLATFORM = "extra_platform"
         private const val DELAY_24H_MS = 24L * 60L * 60L * 1_000L
 
-        fun schedule24hReminder(context: Context, lead: LeadItem): Boolean {
+        fun schedule24hReminder(context: Context, lead: LeadItem): Boolean =
+            scheduleAt(context, lead, System.currentTimeMillis() + DELAY_24H_MS)
+
+        fun scheduleAt(context: Context, lead: LeadItem, triggerAtMs: Long): Boolean {
             return runCatching {
                 val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val intent = Intent(context, FollowUpReminderReceiver::class.java).apply {
@@ -42,10 +45,9 @@ class FollowUpReminderReceiver : BroadcastReceiver() {
                     intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                val triggerAt = System.currentTimeMillis() + DELAY_24H_MS
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
-                    triggerAt,
+                    triggerAtMs.coerceAtLeast(System.currentTimeMillis() + 60_000L),
                     pendingIntent
                 )
             }.isSuccess
