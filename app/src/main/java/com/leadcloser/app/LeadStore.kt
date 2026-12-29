@@ -24,6 +24,7 @@ object LeadStore {
     private const val KEY_REMOTE_QUOTA = "remote_quota_json"
     private const val KEY_PROFILE_QUOTAS = "profile_quotas_json"
     private const val KEY_MEDIA = "media_library_json"
+    private const val KEY_DEMOS = "saved_demos_json"
 
     private const val KEY_API_BASE_URL = "api_base_url"
     private const val KEY_API_KEY = "api_key"
@@ -85,6 +86,9 @@ object LeadStore {
 
     private val _mediaFlow = MutableStateFlow<List<MediaAsset>>(emptyList())
     val mediaFlow: StateFlow<List<MediaAsset>> = _mediaFlow.asStateFlow()
+
+    private val _demosFlow = MutableStateFlow<List<DemoAsset>>(emptyList())
+    val demosFlow: StateFlow<List<DemoAsset>> = _demosFlow.asStateFlow()
 
     private val _settingsFlow = MutableStateFlow(AppSettings())
     val settingsFlow: StateFlow<AppSettings> = _settingsFlow.asStateFlow()

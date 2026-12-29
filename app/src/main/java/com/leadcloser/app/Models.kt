@@ -45,6 +45,14 @@ data class MediaAsset(
     val createdAt: Long = System.currentTimeMillis()
 )
 
+data class DemoAsset(
+    val id: String,
+    val title: String,
+    val html: String,
+    val score: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 data class PendingDirectReply(
     val leadId: String,
     val text: String,
