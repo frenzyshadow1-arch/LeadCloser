@@ -150,6 +150,8 @@ import com.leadcloser.app.AiClient
 import com.leadcloser.app.AppAction
 import com.leadcloser.app.AppSettings
 import com.leadcloser.app.ChatMessage
+import com.leadcloser.app.ChatRepository
+import com.leadcloser.app.BannerType
 import com.leadcloser.app.CloudMicRecorder
 import com.leadcloser.app.DemoAsset
 import com.leadcloser.app.DemoHtmlTools
@@ -932,23 +934,51 @@ private fun LeadCard(
                 }
 
                 val cardContext = LocalContext.current
-                OutlinedButton(
-                    onClick = {
-                        val ok = FollowUpReminderReceiver.schedule24hReminder(cardContext, lead)
-                        if (ok) {
-                            android.widget.Toast.makeText(
-                                cardContext,
-                                "Reminder set for 24h → ${lead.sender}",
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
+                var showRemindMenu by remember { mutableStateOf(false) }
+                Box {
+                    OutlinedButton(
+                        onClick = { showRemindMenu = true },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        border = BorderStroke(1.dp, HairlineBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen)
+                    ) {
+                        Icon(Icons.Outlined.NotificationsActive, contentDescription = "Remind", modifier = Modifier.size(16.dp))
+                    }
+                    DropdownMenu(
+                        expanded = showRemindMenu,
+                        onDismissRequest = { showRemindMenu = false }
+                    ) {
+                        val now = System.currentTimeMillis()
+                        val cal = java.util.Calendar.getInstance()
+                        val tom11 = (cal.clone() as java.util.Calendar).apply {
+                            add(java.util.Calendar.DAY_OF_YEAR, 1)
+                            set(java.util.Calendar.HOUR_OF_DAY, 11)
+                            set(java.util.Calendar.MINUTE, 0)
+                            set(java.util.Calendar.SECOND, 0)
+                        }.timeInMillis
+                        val tom18 = (cal.clone() as java.util.Calendar).apply {
+                            add(java.util.Calendar.DAY_OF_YEAR, 1)
+                            set(java.util.Calendar.HOUR_OF_DAY, 18)
+                            set(java.util.Calendar.MINUTE, 0)
+                            set(java.util.Calendar.SECOND, 0)
+                        }.timeInMillis
+                        listOf(
+                            "Today +2h" to (now + 2L * 60L * 60L * 1_000L),
+                            "Tomorrow 11 AM" to tom11,
+                            "Tomorrow 6 PM" to tom18,
+                            "In 24 Hours" to (now + 24L * 60L * 60L * 1_000L)
+                        ).forEach { (label, ts) ->
+                            DropdownMenuItem(
+                                text = { Text(label, fontSize = 12.sp) },
+                                onClick = {
+                                    showRemindMenu = false
+                                    FollowUpReminderReceiver.scheduleAt(cardContext, lead, ts)
+                                    ChatRepository.showBanner("Reminder ($label) → ${lead.sender}", BannerType.INFO)
+                                }
+                            )
                         }
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    border = BorderStroke(1.dp, HairlineBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen)
-                ) {
-                    Icon(Icons.Outlined.NotificationsActive, contentDescription = "Remind in 24h", modifier = Modifier.size(16.dp))
+                    }
                 }
             }
 
@@ -2577,6 +2607,22 @@ private fun SettingsScreen(
                                     )
                                 )
                             }
+                            OutlinedTextField(
+                                value = ttsBaseUrl,
+                                onValueChange = { ttsBaseUrl = it },
+                                label = { Text("Cloud TTS Base URL (optional)") },
+                                placeholder = { Text("Blank = uses active/saved provider") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = ttsApiKey,
+                                onValueChange = { ttsApiKey = it },
+                                label = { Text("Cloud TTS API Key (optional)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
