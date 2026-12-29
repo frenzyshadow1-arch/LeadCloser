@@ -908,7 +908,7 @@ private fun LeadCard(
                     border = BorderStroke(1.dp, HairlineBorder),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen)
                 ) {
-                    Icon(Icons.Outlined.Alarm, contentDescription = "Remind in 24h", modifier = Modifier.size(16.dp))
+                    Icon(Icons.Outlined.NotificationsActive, contentDescription = "Remind in 24h", modifier = Modifier.size(16.dp))
                 }
             }
 
