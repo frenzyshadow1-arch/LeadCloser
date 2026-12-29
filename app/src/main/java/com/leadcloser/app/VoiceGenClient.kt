@@ -320,7 +320,11 @@ object VoiceGenClient {
                     }
                     val code = connection.responseCode
                     if (code !in 200..299) {
-                        throw IllegalStateException("HTTP $code")
+                        val errSnippet = runCatching {
+                            connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                                .replace(Regex("\\s+"), " ").take(60)
+                        }.getOrDefault("")
+                        throw IllegalStateException(if (errSnippet.isNotBlank()) "HTTP $code: $errSnippet" else "HTTP $code")
                     }
                     val cType = connection.contentType.orEmpty().lowercase(Locale.US)
                     if (cType.contains("json")) {

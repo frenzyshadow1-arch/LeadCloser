@@ -25,6 +25,10 @@ object AiClient {
     private val LIGHT_MODEL_HINTS = listOf("lite", "mini", "flash", "instant", "3b", "4b", "7b", "8b", "small", "haiku", "nano")
     private val HEAVY_MODEL_HINTS = listOf("27b", "32b", "70b", "72b", "120b", "405b", "thinking", "reason", "uncens", "r1", "opus")
     private val CODING_MODEL_HINTS = listOf("coder", "code", "sonnet", "gpt-4", "qwen", "gemini", "70b", "32b", "27b", "llama", "deepseek")
+    private val EXCLUDED_AUTO_HINTS = listOf(
+        "allam", "arabic", "safeguard", "guard", "moderation",
+        "whisper", "tts", "orpheus", "playai", "audio", "speech", "embed", "rerank", "compound"
+    )
 
     private val BUSINESS_INTENT_KEYWORDS = listOf(
         "price", "pricing", "rate", "cost", "budget", "charge", "quote", "discount", "bargain",
@@ -88,6 +92,7 @@ object AiClient {
 
     private fun scoreModelForTask(modelId: String, heavyTask: Boolean): Int {
         val lower = modelId.lowercase(Locale.US)
+        if (EXCLUDED_AUTO_HINTS.any { lower.contains(it) }) return -1000
         return if (heavyTask) {
             var score = 0
             if (CODING_MODEL_HINTS.any { lower.contains(it) }) score += 30
