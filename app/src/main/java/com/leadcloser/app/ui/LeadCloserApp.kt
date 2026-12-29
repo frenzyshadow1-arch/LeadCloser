@@ -2022,8 +2022,26 @@ private fun SettingsScreen(
                                         selected = selected,
                                         onClick = {
                                             if (preset.baseUrl.isNotEmpty()) {
+                                                val match = profiles.firstOrNull {
+                                                    it.baseUrl.trim().trimEnd('/').equals(preset.baseUrl.trimEnd('/'), ignoreCase = true)
+                                                }
                                                 apiBaseUrl = preset.baseUrl
-                                                if (profileName.isBlank()) profileName = preset.name
+                                                apiKey = match?.apiKey ?: ""
+                                                profileName = match?.name ?: preset.name
+                                                if (match != null) {
+                                                    val switched = settings.copy(
+                                                        apiBaseUrl = match.baseUrl,
+                                                        apiKey = match.apiKey,
+                                                        detectedProvider = match.detectedCompany,
+                                                        activeProfileId = match.id
+                                                    )
+                                                    onSaveSettings(switched)
+                                                    LeadStore.clearRemoteQuota(context)
+                                                }
+                                            } else {
+                                                apiBaseUrl = ""
+                                                apiKey = ""
+                                                profileName = ""
                                             }
                                         },
                                         label = { Text(preset.name, fontSize = 11.sp) },
@@ -2045,13 +2063,23 @@ private fun SettingsScreen(
                             OutlinedTextField(
                                 value = apiKey,
                                 onValueChange = { apiKey = it },
-                                label = { Text("API Key") },
-                                placeholder = { Text("Entered at runtime (stored locally)") },
+                                label = { Text("API Key (${detectedLabel})") },
+                                placeholder = { Text("Entered at runtime (saved per provider)") },
                                 singleLine = true,
                                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                                 trailingIcon = {
-                                    TextButton(onClick = { showKey = !showKey }) {
-                                        Text(if (showKey) "Hide" else "Show", fontSize = 12.sp)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (apiKey.isNotEmpty()) {
+                                            IconButton(
+                                                onClick = { apiKey = "" },
+                                                modifier = Modifier.size(30.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.Close, contentDescription = "Clear key", tint = ErrorRed, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                        TextButton(onClick = { showKey = !showKey }) {
+                                            Text(if (showKey) "Hide" else "Show", fontSize = 12.sp)
+                                        }
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
@@ -2067,10 +2095,28 @@ private fun SettingsScreen(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = {
-                                        val updated = buildCurrentSettings(detectedLabel)
-                                        onSaveSettings(updated)
-                                        onNotify("AI settings saved")
-                                        runSyncModelsAndQuota(updated)
+                                        val cleanUrl = apiBaseUrl.trim()
+                                        val cleanKey = apiKey.trim()
+                                        var nextSettings = buildCurrentSettings(detectedLabel)
+                                        if (cleanUrl.isNotEmpty()) {
+                                            val existing = profiles.firstOrNull {
+                                                it.baseUrl.trim().trimEnd('/').equals(cleanUrl.trimEnd('/'), ignoreCase = true)
+                                            }
+                                            val saved = LeadStore.upsertProfile(
+                                                context,
+                                                ProviderProfile(
+                                                    id = existing?.id ?: "",
+                                                    name = profileName.trim().ifEmpty { existing?.name ?: detectedLabel },
+                                                    baseUrl = cleanUrl,
+                                                    apiKey = cleanKey,
+                                                    detectedCompany = detectedLabel
+                                                )
+                                            )
+                                            nextSettings = nextSettings.copy(activeProfileId = saved.id)
+                                        }
+                                        onSaveSettings(nextSettings)
+                                        onNotify(if (cleanKey.isEmpty()) "Saved ($detectedLabel — key cleared)" else "Saved for $detectedLabel")
+                                        runSyncModelsAndQuota(nextSettings)
                                     },
                                     modifier = Modifier.weight(1f),
                                     shape = RoundedCornerShape(10.dp),
